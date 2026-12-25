@@ -1,22 +1,97 @@
-import {WebSocketServer} from 'ws';
-export function attachWebSocketHub(server,{loadAfter,getScore=async()=>null}={}){
- const wss=new WebSocketServer({noServer:true}),clients=new Map();
- server.on('upgrade',(req,socket,head)=>{const url=new URL(req.url,'http://localhost');if(url.pathname!=='/ws')return socket.destroy();wss.handleUpgrade(req,socket,head,ws=>wss.emit('connection',ws,req));});
- wss.on('connection',(ws,req)=>{
-  const url=new URL(req.url,'http://localhost'),matchId=url.searchParams.get('matchId')||'demo',since=Math.max(0,Number(url.searchParams.get('since'))||0);
-  const subscriber={ws,replaying:true,buffer:[],lastSeq:since};
-  if(!clients.has(matchId))clients.set(matchId,new Set());clients.get(matchId).add(subscriber);
-  ws.on('close',()=>clients.get(matchId)?.delete(subscriber));
-  (async()=>{try{
-   const replay=await loadAfter(matchId,since);
-   let highWater=since;
-   for(const event of replay){if(event.seq<=subscriber.lastSeq)continue;if(ws.readyState!==1)return;ws.send(JSON.stringify(event));subscriber.lastSeq=event.seq;highWater=Math.max(highWater,event.seq);}
-   const queued=subscriber.buffer.sort((a,b)=>a.seq-b.seq);subscriber.buffer=[];
-   for(const event of queued){if(event.seq<=Math.max(highWater,subscriber.lastSeq))continue;if(ws.readyState!==1)return;ws.send(JSON.stringify(event));subscriber.lastSeq=event.seq;}
-   subscriber.replaying=false;
-  }catch(error){ws.close(1011,'Replay unavailable');console.error('WebSocket replay failed:',error.message);}})();
- });
- function publish(matchId,event){for(const subscriber of clients.get(matchId)||[]){if(subscriber.ws.readyState!==1)continue;if(event.seq<=subscriber.lastSeq)continue;if(subscriber.replaying)subscriber.buffer.push(event);else{subscriber.ws.send(JSON.stringify(event));subscriber.lastSeq=event.seq;}}}
- async function close(){for(const set of clients.values())for(const sub of set)sub.ws.close();await new Promise(resolve=>wss.close(()=>resolve()));}
- return {wss,publish,close,clientCount:id=>clients.get(id)?.size||0};
+import { WebSocketServer } from 'ws';
+
+const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+function parseSince(rawSince) {
+  if (rawSince === null) return 0;
+  if (!/^(0|[1-9]\d*)$/.test(rawSince)) return null;
+  const since = Number(rawSince);
+  return Number.isSafeInteger(since) ? since : null;
+}
+
+export function attachWebSocketHub(server, { loadAfter } = {}) {
+  if (typeof loadAfter !== 'function') {
+    throw new TypeError('WebSocket hub requires a loadAfter(matchId, since) function.');
+  }
+
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  const clients = new Map();
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname !== '/ws') return socket.destroy();
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+  });
+
+  function addPending(subscriber, event) {
+    if (!event || event.type !== 'ball' || !Number.isSafeInteger(event.seq) || event.seq < 1) return;
+    if (event.seq <= subscriber.lastSeq) return;
+    // A seq key prevents duplicate replay/live copies entering the send queue.
+    subscriber.pending.set(event.seq, event);
+  }
+
+  function drain(subscriber) {
+    if (subscriber.draining || subscriber.ws.readyState !== 1) return;
+    subscriber.draining = true;
+
+    (async () => {
+      while (subscriber.ws.readyState === 1) {
+        // Registering before this first read closes the replay/subscription gap.
+        // While this read is pending, published balls are added to pending too.
+        const persisted = await loadAfter(subscriber.matchId, subscriber.lastSeq);
+        for (const event of persisted) addPending(subscriber, event);
+
+        const ordered = [...subscriber.pending.values()].sort((a, b) => a.seq - b.seq);
+        if (ordered.length === 0) break;
+
+        for (const event of ordered) {
+          subscriber.pending.delete(event.seq);
+          if (event.seq <= subscriber.lastSeq) continue;
+          if (subscriber.ws.readyState !== 1) return;
+          subscriber.ws.send(JSON.stringify(event));
+          subscriber.lastSeq = event.seq;
+        }
+      }
+    })().catch(error => {
+      if (subscriber.ws.readyState === 1) subscriber.ws.close(1011, 'Replay unavailable');
+      console.error('WebSocket replay failed:', error.message);
+    }).finally(() => {
+      subscriber.draining = false;
+      if (subscriber.pending.size > 0 && subscriber.ws.readyState === 1) drain(subscriber);
+    });
+  }
+
+  wss.on('connection', (ws, req) => {
+    const url = new URL(req.url, 'http://localhost');
+    const matchId = url.searchParams.get('matchId') || 'demo';
+    const since = parseSince(url.searchParams.get('since'));
+    if (!MATCH_ID_PATTERN.test(matchId) || since === null) {
+      ws.close(1008, 'Invalid matchId or since');
+      return;
+    }
+
+    const subscriber = { ws, matchId, lastSeq: since, pending: new Map(), draining: false };
+    if (!clients.has(matchId)) clients.set(matchId, new Set());
+    clients.get(matchId).add(subscriber);
+    ws.on('close', () => clients.get(matchId)?.delete(subscriber));
+
+    // The client is subscribed before replay begins; live events buffer in pending.
+    drain(subscriber);
+  });
+
+  function publish(matchId, event) {
+    for (const subscriber of clients.get(matchId) || []) {
+      addPending(subscriber, event);
+      drain(subscriber);
+    }
+  }
+
+  async function close() {
+    for (const subscribers of clients.values()) {
+      for (const subscriber of subscribers) subscriber.ws.close();
+    }
+    await new Promise(resolve => wss.close(() => resolve()));
+  }
+
+  return { wss, publish, close, clientCount: matchId => clients.get(matchId)?.size || 0 };
 }
