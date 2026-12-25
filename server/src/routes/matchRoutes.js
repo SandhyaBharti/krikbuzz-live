@@ -1,11 +1,16 @@
 import { Router } from 'express';
+import mongoose from 'mongoose';
 import { Match } from '../models/Match.js';
 import { Ball } from '../models/Ball.js';
 import { MatchCounter } from '../models/MatchCounter.js';
+import { Prediction } from '../models/Prediction.js';
 import { getScore } from '../services/scoreService.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PREDICTION_RANGES = new Set(['0-5', '6-10', '11-15', '16+']);
+const ILLEGAL_EXTRA_TYPES = new Set(['wide', 'no-ball']);
+const T20_MAX_LEGAL_BALLS = 20 * 6;
 
 function parseSince(value) {
   if (value === undefined) return 0;
@@ -14,7 +19,60 @@ function parseSince(value) {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-export function makeMatchRoutes({ models = { Match, Ball, MatchCounter }, engine = null } = {}) {
+function userIdOf(user) {
+  return user?._id ?? user?.id;
+}
+
+function publicPrediction(prediction) {
+  return {
+    id: String(prediction._id ?? prediction.id),
+    matchId: prediction.matchId,
+    innings: prediction.innings,
+    over: prediction.over,
+    predictedRange: prediction.predictedRange,
+    actualRuns: prediction.actualRuns ?? null,
+    points: prediction.points ?? 0,
+    status: prediction.status,
+    createdAt: prediction.createdAt,
+    updatedAt: prediction.updatedAt
+  };
+}
+
+async function getActivePredictionTarget(models, matchId) {
+  const match = await models.Match.findOne({ matchId }).lean();
+  if (!match) return { kind: 'missing' };
+  if (match.status !== 'live') return { kind: 'inactive', match };
+
+  const innings = Number.isInteger(match.innings) && match.innings > 0 ? match.innings : 1;
+  const balls = await models.Ball.find({ matchId, innings }).sort({ seq: 1 }).lean();
+  const legalBalls = balls.reduce((count, ball) =>
+    count + (ball.legal === true && !ILLEGAL_EXTRA_TYPES.has(ball.extraType) ? 1 : 0), 0);
+
+  // The simulator advances Match.innings when it starts the next T20 innings.
+  // If the previous innings has all 120 legal balls, target the following innings.
+  if (match.format === 'T20' && legalBalls >= T20_MAX_LEGAL_BALLS) {
+    return { kind: 'active', innings: innings + 1, over: 0 };
+  }
+
+  const latest = balls.at(-1);
+  return {
+    kind: 'active',
+    innings,
+    // Ball.over is based on legal-ball position, so wides/no-balls do not require
+    // assuming six delivery documents per over. Any stored delivery starts its over.
+    over: latest ? latest.over + 1 : 0
+  };
+}
+
+function isPredictionRange(value) {
+  return typeof value === 'string' && PREDICTION_RANGES.has(value);
+}
+
+function isDuplicateKey(error) {
+  return error?.code === 11000;
+}
+
+export function makeMatchRoutes({ models = { Match, Ball, MatchCounter, Prediction }, engine = null } = {}) {
   const routes = Router();
 
   routes.get('/', async (req, res, next) => {
@@ -53,6 +111,92 @@ export function makeMatchRoutes({ models = { Match, Ball, MatchCounter }, engine
         .sort({ seq: 1 })
         .lean();
       return res.json({ balls });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  routes.post('/:id/predictions', requireAuth, async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+      if (!isPredictionRange(req.body?.predictedRange)) {
+        return res.status(400).json({ error: 'predictedRange must be one of 0-5, 6-10, 11-15, or 16+.' });
+      }
+
+      const target = await getActivePredictionTarget(models, id);
+      if (target.kind === 'missing') return res.status(404).json({ error: 'Match not found.' });
+      if (target.kind === 'inactive') return res.status(409).json({ error: 'Predictions are closed for this match.' });
+
+      try {
+        const prediction = await models.Prediction.create({
+          userId: userIdOf(req.user),
+          matchId: id,
+          innings: target.innings,
+          over: target.over,
+          predictedRange: req.body.predictedRange
+        });
+        return res.status(201).json({ prediction: publicPrediction(prediction) });
+      } catch (error) {
+        if (isDuplicateKey(error)) {
+          return res.status(409).json({ error: 'A prediction already exists for this match, innings, and over.' });
+        }
+        throw error;
+      }
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  routes.patch('/:id/predictions/:predictionId', requireAuth, async (req, res, next) => {
+    try {
+      const { id, predictionId } = req.params;
+      if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+      if (!mongoose.isObjectIdOrHexString(predictionId)) {
+        return res.status(400).json({ error: 'Invalid prediction id.' });
+      }
+      if (!isPredictionRange(req.body?.predictedRange)) {
+        return res.status(400).json({ error: 'predictedRange must be one of 0-5, 6-10, 11-15, or 16+.' });
+      }
+
+      const prediction = await models.Prediction.findById(predictionId);
+      if (!prediction || prediction.matchId !== id || String(prediction.userId) !== String(userIdOf(req.user))) {
+        return res.status(404).json({ error: 'Prediction not found.' });
+      }
+
+      const target = await getActivePredictionTarget(models, id);
+      if (target.kind === 'missing') return res.status(404).json({ error: 'Match not found.' });
+      if (target.kind === 'inactive') return res.status(409).json({ error: 'Predictions are closed for this match.' });
+      if (prediction.status !== 'pending' || prediction.innings !== target.innings || prediction.over !== target.over) {
+        return res.status(409).json({ error: 'This over has started; the prediction can no longer be edited.' });
+      }
+
+      const overStarted = await models.Ball.exists({
+        matchId: id,
+        innings: prediction.innings,
+        over: prediction.over
+      });
+      if (overStarted) return res.status(409).json({ error: 'This over has started; the prediction can no longer be edited.' });
+
+      prediction.predictedRange = req.body.predictedRange;
+      await prediction.save();
+      return res.json({ prediction: publicPrediction(prediction) });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  routes.get('/:id/predictions/me', requireAuth, async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+      const matchExists = await models.Match.exists({ matchId: id });
+      if (!matchExists) return res.status(404).json({ error: 'Match not found.' });
+
+      const predictions = await models.Prediction.find({ matchId: id, userId: userIdOf(req.user) })
+        .sort({ innings: 1, over: 1 })
+        .lean();
+      return res.json({ predictions: predictions.map(publicPrediction) });
     } catch (error) {
       return next(error);
     }
