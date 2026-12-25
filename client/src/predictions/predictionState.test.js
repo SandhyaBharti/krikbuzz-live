@@ -5,14 +5,42 @@ import {
   isLatestHistoryRequest,
   isPredictionCorrect,
   legalDeliveriesForTarget,
+  predictionChoiceLabel,
+  predictionSubmissionPayload,
   PREDICTION_RANGES,
   predictionOverHasStarted,
   selectCurrentPrediction,
-  targetHasStarted
+  targetHasStarted,
+  upcomingPredictionTarget
 } from './predictionState.js';
 
-test('prediction options contain exactly the four supported ranges', () => {
-  assert.deepEqual(PREDICTION_RANGES, ['0-5', '6-10', '11-15', '16+']);
+test('prediction options contain exactly the three official buckets', () => {
+  assert.deepEqual(PREDICTION_RANGES, ['0-5', '6-10', '11+']);
+});
+
+test('creates the official payload only from a valid target and bucket', () => {
+  assert.deepEqual(predictionSubmissionPayload({ innings: 1, over: 4 }, '6-10'), {
+    innings: 1, over: 4, bucket: '6-10'
+  });
+  assert.equal(predictionSubmissionPayload({ innings: 1, over: 4 }, '11-15'), null);
+  assert.equal(predictionSubmissionPayload(null, '0-5'), null);
+});
+
+test('preserves ambiguous legacy labels without treating them as official buckets', () => {
+  assert.equal(predictionChoiceLabel({ predictedRange: '11-15' }), '11-15');
+  assert.equal(predictionChoiceLabel({ predictedRange: '16+' }), '16+');
+});
+
+test('derives upcoming target from persisted ball history and current innings', () => {
+  assert.deepEqual(upcomingPredictionTarget([], {
+    status: 'live', score: { innings: 1, legalBalls: 0 }
+  }), { innings: 1, over: 0 });
+  assert.deepEqual(upcomingPredictionTarget([
+    { innings: 1, over: 1, seq: 7, legal: true }
+  ], { status: 'live', score: { innings: 1, legalBalls: 7 } }), { innings: 1, over: 2 });
+  assert.deepEqual(upcomingPredictionTarget([
+    { innings: 1, over: 19, seq: 120, legal: true }
+  ], { status: 'live', format: 'T20', score: { innings: 2, legalBalls: 0 } }), { innings: 2, over: 0 });
 });
 
 test('selects an unstarted prediction that is ahead of persisted match state', () => {

@@ -7,7 +7,7 @@ const makePrediction = (overrides = {}) => new Prediction({
   matchId: 'demo',
   innings: 1,
   over: 0,
-  predictedRange: '6-10',
+  bucket: '6-10',
   ...overrides
 });
 
@@ -24,23 +24,36 @@ describe('Prediction model', () => {
     expect(Prediction.schema.options.timestamps).toBe(true);
   });
 
-  it.each(['0-5', '6-10', '11-15', '16+'])(
-    'accepts prediction range %s', async predictedRange => {
-      await expect(makePrediction({ predictedRange }).validate()).resolves.toBeUndefined();
+  it.each(['0-5', '6-10', '11+'])(
+    'accepts official bucket %s', async bucket => {
+      await expect(makePrediction({ bucket }).validate()).resolves.toBeUndefined();
     }
   );
 
-  it('rejects an unsupported prediction range', async () => {
-    const error = await validationError(makePrediction({ predictedRange: '11+' }));
-    expect(error.errors.predictedRange).toBeDefined();
+  it('rejects an unsupported official bucket', async () => {
+    const error = await validationError(makePrediction({ bucket: '11-15' }));
+    expect(error.errors.bucket).toBeDefined();
   });
 
-  it('requires userId, matchId, innings, over, and predictedRange', async () => {
+  it('requires userId, matchId, innings, over, and either bucket or legacy predictedRange', async () => {
     const prediction = new Prediction({});
     const error = await validationError(prediction);
-    for (const field of ['userId', 'matchId', 'innings', 'over', 'predictedRange']) {
+    for (const field of ['userId', 'matchId', 'innings', 'over', 'bucket']) {
       expect(error.errors[field]).toBeDefined();
     }
+  });
+
+  it('keeps old four-range records valid without reinterpreting them', async () => {
+    for (const predictedRange of ['0-5', '6-10', '11-15', '16+']) {
+      const legacy = makePrediction({ bucket: undefined, predictedRange });
+      await expect(legacy.validate()).resolves.toBeUndefined();
+    }
+  });
+
+  it('rejects setting both a new bucket and a legacy range', async () => {
+    const error = await validationError(makePrediction({ bucket: '11+', predictedRange: '16+' }));
+    expect(error.errors.bucket).toBeDefined();
+    expect(error.errors.predictedRange).toBeDefined();
   });
 
   it.each([
@@ -72,12 +85,10 @@ describe('Prediction model', () => {
       .resolves.toBeUndefined();
     await expect(makePrediction({ status: 'scored', actualRuns: 8, points: 0 }).validate())
       .resolves.toBeUndefined();
+    await expect(makePrediction({ status: 'scored', actualRuns: 8, points: 3 }).validate())
+      .resolves.toBeUndefined();
   });
 
-  it('rejects a scored prediction with 3 points', async () => {
-    const error = await validationError(makePrediction({ status: 'scored', actualRuns: 8, points: 3 }));
-    expect(error.errors.points).toBeDefined();
-  });
   it('rejects scoring data or points on a pending prediction', async () => {
     const withRuns = await validationError(makePrediction({ actualRuns: 8 }));
     const withPoints = await validationError(makePrediction({ points: 3 }));

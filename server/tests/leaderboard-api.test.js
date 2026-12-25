@@ -101,6 +101,18 @@ describe('leaderboard APIs', () => {
     expect(Prediction.aggregate.mock.calls[0][0][0]).toEqual({ $match: { status: 'scored' } });
   });
 
+  it('includes adjacent-bucket points from scored records without counting them as exact predictions', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const { app } = createHarness({
+      predictions: [row(userId, 'demo', 3), row(userId, 'demo', 10), row(userId, 'demo', 0)],
+      users: [{ _id: userId, name: 'Ravi' }]
+    });
+    const response = await authorized(request(app).get('/api/matches/demo/leaderboard'));
+    expect(response.body.leaderboard[0]).toMatchObject({
+      totalPoints: 13, predictionsScored: 3, correctPredictions: 1, accuracy: 33.33
+    });
+  });
+
   it('uses competition ranks based on points and sorts ties deterministically', async () => {
     const a = new mongoose.Types.ObjectId('000000000000000000000003');
     const b = new mongoose.Types.ObjectId('000000000000000000000002');

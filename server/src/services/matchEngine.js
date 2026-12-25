@@ -5,6 +5,7 @@ import { Prediction } from '../models/Prediction.js';
 import { getScore } from './scoreService.js';
 import { isLegalDelivery, scoreCompletedOver } from './predictionService.js';
 import { allocateNextSequence } from './sequenceService.js';
+import { matchOperationQueue } from './matchOperationQueue.js';
 
 const outcomes = [
   { batterRuns: 0, extras: 0, extraType: null, legal: true, wicket: false },
@@ -27,7 +28,8 @@ export function createMatchEngine({
   publish = () => {},
   random = Math.random,
   clock = () => new Date(),
-  intervalMs = 2000
+  intervalMs = 2000,
+  operationQueue = matchOperationQueue
 } = {}) {
   if (!Number.isFinite(intervalMs) || intervalMs < 0) {
     throw new TypeError('intervalMs must be a non-negative number.');
@@ -94,7 +96,7 @@ export function createMatchEngine({
   }
 
   function enqueue() {
-    const result = tail.then(deliver);
+    const result = operationQueue.run('demo', deliver);
     tail = result.catch(error => console.error('Ball simulator delivery failed:', error.message));
     return result;
   }

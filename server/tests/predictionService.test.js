@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   actualRunsForOver,
+  predictionBucketForRuns,
   pointsForPrediction,
   predictionRangeForRuns,
+  pointsForLegacyPrediction,
   scoreCompletedOver
 } from '../src/services/predictionService.js';
 
@@ -36,7 +38,11 @@ function createModels({ balls = [], predictions = [] } = {}) {
 const ball = (seq, overrides = {}) => ({
   matchId: 'demo', innings: 1, over: 0, seq, totalRuns: 1, legal: true, extraType: null, ...overrides
 });
-const prediction = (id, predictedRange, overrides = {}) => ({
+const prediction = (id, bucket, overrides = {}) => ({
+  _id: id, userId: `user-${id}`, matchId: 'demo', innings: 1, over: 0,
+  bucket, points: 0, actualRuns: null, status: 'pending', ...overrides
+});
+const legacyPrediction = (id, predictedRange, overrides = {}) => ({
   _id: id, userId: `user-${id}`, matchId: 'demo', innings: 1, over: 0,
   predictedRange, points: 0, actualRuns: null, status: 'pending', ...overrides
 });
@@ -46,20 +52,29 @@ const sixLegal = () => Array.from({ length: 6 }, (_, index) => ball(index + 1));
 describe('prediction scoring service', () => {
   it.each([
     [0, '0-5'], [5, '0-5'], [6, '6-10'], [10, '6-10'],
-    [11, '11-15'], [15, '11-15'], [16, '16+'], [40, '16+']
-  ])('maps %i actual runs to %s', (runs, range) => {
-    expect(predictionRangeForRuns(runs)).toBe(range);
+    [11, '11+'], [15, '11+'], [16, '11+'], [40, '11+']
+  ])('maps %i actual runs to official bucket %s', (runs, bucket) => {
+    expect(predictionBucketForRuns(runs)).toBe(bucket);
   });
 
-  it('awards exactly 10 points for a correct prediction and zero otherwise', () => {
+  it('awards 10 exact, 3 adjacent, and 0 non-adjacent points', () => {
     expect(pointsForPrediction('6-10', 8)).toBe(10);
-    expect(pointsForPrediction('0-5', 8)).toBe(0);
+    expect(pointsForPrediction('0-5', 8)).toBe(3);
+    expect(pointsForPrediction('11+', 8)).toBe(3);
+    expect(pointsForPrediction('0-5', 16)).toBe(0);
+    expect(pointsForPrediction('11+', 5)).toBe(0);
   });
 
   it.each([
-    ['0-5', 5], ['6-10', 10], ['11-15', 15], ['16+', 16]
-  ])('awards 10 for correct range %s', (range, runs) => {
-    expect(pointsForPrediction(range, runs)).toBe(10);
+    ['0-5', 0], ['0-5', 5], ['6-10', 6], ['6-10', 10], ['11+', 11], ['11+', 100]
+  ])('awards 10 at official bucket boundary %s / %i runs', (bucket, runs) => {
+    expect(pointsForPrediction(bucket, runs)).toBe(10);
+  });
+
+  it('keeps legacy scoring boundaries and does not reinterpret old upper ranges', () => {
+    expect(predictionRangeForRuns(15)).toBe('11-15');
+    expect(pointsForLegacyPrediction('11-15', 13)).toBe(10);
+    expect(pointsForLegacyPrediction('16+', 13)).toBe(0);
   });
 
   it('includes wide and no-ball runs but does not count them as legal deliveries', async () => {
@@ -94,17 +109,32 @@ describe('prediction scoring service', () => {
 
   it('awards correct or zero points independently for multiple users and all ranges', async () => {
     const predictions = [
-      prediction('p0', '0-5'), prediction('p1', '6-10'),
-      prediction('p2', '11-15'), prediction('p3', '16+')
+      prediction('p0', '0-5'), prediction('p1', '6-10'), prediction('p2', '11+')
     ];
     const { models, state } = createModels({
       balls: sixLegal().map(item => ({ ...item, totalRuns: item.seq === 1 ? 16 : 0 })),
       predictions
     });
     const result = await scoreCompletedOver(models, overId);
-    expect(result).toEqual({ completed: true, actualRuns: 16, scoredCount: 4 });
+    expect(result).toEqual({ completed: true, actualRuns: 16, scoredCount: 3 });
     expect(state.predictions.map(row => [row.actualRuns, row.points, row.status])).toEqual([
-      [16, 0, 'scored'], [16, 0, 'scored'], [16, 0, 'scored'], [16, 10, 'scored']
+      [16, 0, 'scored'], [16, 3, 'scored'], [16, 10, 'scored']
+    ]);
+  });
+
+  it('scores pending legacy records under their old meaning and leaves already-scored points untouched', async () => {
+    const predictions = [
+      legacyPrediction('old-a', '11-15'),
+      legacyPrediction('old-b', '16+'),
+      legacyPrediction('old-scored', '11-15', { status: 'scored', actualRuns: 12, points: 10 })
+    ];
+    const { models, state } = createModels({
+      balls: sixLegal().map((item, index) => ({ ...item, totalRuns: index === 0 ? 13 : 0 })),
+      predictions
+    });
+    await scoreCompletedOver(models, overId);
+    expect(state.predictions.map(row => [row.predictedRange, row.actualRuns, row.points, row.status])).toEqual([
+      ['11-15', 13, 10, 'scored'], ['16+', 13, 0, 'scored'], ['11-15', 12, 10, 'scored']
     ]);
   });
 

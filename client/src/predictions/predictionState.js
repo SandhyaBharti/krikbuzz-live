@@ -1,4 +1,40 @@
-export const PREDICTION_RANGES = ['0-5', '6-10', '11-15', '16+'];
+export const PREDICTION_BUCKETS = ['0-5', '6-10', '11+'];
+export const PREDICTION_RANGES = PREDICTION_BUCKETS;
+const LEGACY_COMPATIBLE_BUCKETS = new Set(['0-5', '6-10']);
+
+export function bucketForPrediction(prediction) {
+  if (PREDICTION_BUCKETS.includes(prediction?.bucket)) return prediction.bucket;
+  return LEGACY_COMPATIBLE_BUCKETS.has(prediction?.predictedRange) ? prediction.predictedRange : null;
+}
+
+export function predictionChoiceLabel(prediction) {
+  return prediction?.bucket ?? prediction?.predictedRange ?? 'Unknown legacy bucket';
+}
+
+export function upcomingPredictionTarget(balls, matchState) {
+  if (!matchState || matchState.status !== 'live') return null;
+  const score = matchState.score;
+  const matchInnings = Number.isInteger(score?.innings)
+    ? score.innings
+    : Number.isInteger(matchState.innings) ? matchState.innings : null;
+  const latestBall = balls.reduce((latest, ball) => !latest || ball.seq > latest.seq ? ball : latest, null);
+
+  if (latestBall && matchInnings !== null && matchInnings > latestBall.innings) {
+    return { innings: matchInnings, over: 0 };
+  }
+  if (matchInnings !== null && score?.legalBalls >= 120) {
+    return { innings: matchInnings + 1, over: 0 };
+  }
+  if (latestBall) return { innings: latestBall.innings, over: latestBall.over + 1 };
+  if (matchInnings !== null) return { innings: matchInnings, over: 0 };
+  return null;
+}
+
+export function predictionSubmissionPayload(target, bucket) {
+  if (!target || !Number.isInteger(target.innings) || target.innings < 1 ||
+      !Number.isInteger(target.over) || target.over < 0 || !PREDICTION_BUCKETS.includes(bucket)) return null;
+  return { innings: target.innings, over: target.over, bucket };
+}
 
 export function samePredictionTarget(prediction, ball) {
   return Boolean(prediction && ball && prediction.innings === ball.innings && prediction.over === ball.over);
@@ -35,27 +71,11 @@ export function isLatestHistoryRequest(requestId, latestRequestId) {
 
 /** Select only a pending record whose over is still ahead of persisted match state. */
 export function selectCurrentPrediction(predictions, balls, matchState = null) {
-  if (!matchState || matchState.status !== 'live') return null;
-  const pending = predictions.filter(prediction => prediction.status === 'pending');
-  if (pending.length === 0) return null;
-
-  const latestBall = balls.reduce((latest, ball) => !latest || ball.seq > latest.seq ? ball : latest, null);
-  const score = matchState?.score;
-  const matchInnings = Number.isInteger(score?.innings) ? score.innings : null;
-
-  const eligible = pending.filter(prediction => {
-    if (predictionOverHasStarted(prediction, balls, matchState)) return false;
-    if (matchInnings !== null && prediction.innings < matchInnings) return false;
-    if (!latestBall) {
-      if (matchInnings !== null && prediction.innings === matchInnings && prediction.over === 0) return true;
-      return matchInnings !== null && score?.legalBalls >= 120 && prediction.innings === matchInnings + 1 && prediction.over === 0;
-    }
-    if (prediction.innings < latestBall.innings) return false;
-    if (prediction.innings === latestBall.innings) return prediction.over === latestBall.over + 1;
-    return prediction.innings === latestBall.innings + 1 && prediction.over === 0;
-  });
-
-  return eligible.sort((a, b) => a.innings - b.innings || a.over - b.over)[0] ?? null;
+  const target = upcomingPredictionTarget(balls, matchState);
+  if (!target) return null;
+  return predictions.find(prediction => prediction.status === 'pending' &&
+    prediction.innings === target.innings && prediction.over === target.over &&
+    !predictionOverHasStarted(prediction, balls, matchState)) ?? null;
 }
 
 export function isPredictionCorrect(prediction) {

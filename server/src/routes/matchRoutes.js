@@ -9,10 +9,12 @@ import { getScore } from '../services/scoreService.js';
 import { getLeaderboard } from '../services/leaderboardService.js';
 import { askMatchQuestion } from '../services/askMatchService.js';
 import { generateMatchAnswer, GeminiServiceError } from '../services/geminiService.js';
+import { matchOperationQueue } from '../services/matchOperationQueue.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const PREDICTION_RANGES = new Set(['0-5', '6-10', '11-15', '16+']);
+const PREDICTION_BUCKETS = new Set(['0-5', '6-10', '11+']);
+const LEGACY_PREDICTION_RANGES = new Set(['0-5', '6-10', '11-15', '16+']);
 const ILLEGAL_EXTRA_TYPES = new Set(['wide', 'no-ball']);
 const T20_MAX_LEGAL_BALLS = 20 * 6;
 const ASK_QUESTION_MAX_LENGTH = 500;
@@ -70,12 +72,18 @@ function userIdOf(user) {
 }
 
 function publicPrediction(prediction) {
+  const legacyCompatibleBucket = ['0-5', '6-10'].includes(prediction.predictedRange)
+    ? prediction.predictedRange
+    : null;
+  const bucket = prediction.bucket ?? legacyCompatibleBucket;
   return {
     id: String(prediction._id ?? prediction.id),
     matchId: prediction.matchId,
     innings: prediction.innings,
     over: prediction.over,
-    predictedRange: prediction.predictedRange,
+    bucket,
+    // Keep the old response field as an alias for existing API consumers.
+    predictedRange: prediction.predictedRange ?? prediction.bucket,
     actualRuns: prediction.actualRuns ?? null,
     points: prediction.points ?? 0,
     status: prediction.status,
@@ -110,8 +118,12 @@ async function getActivePredictionTarget(models, matchId) {
   };
 }
 
-function isPredictionRange(value) {
-  return typeof value === 'string' && PREDICTION_RANGES.has(value);
+function isPredictionBucket(value) {
+  return typeof value === 'string' && PREDICTION_BUCKETS.has(value);
+}
+
+function isLegacyPredictionRange(value) {
+  return typeof value === 'string' && LEGACY_PREDICTION_RANGES.has(value);
 }
 
 function isDuplicateKey(error) {
@@ -123,7 +135,8 @@ export function makeMatchRoutes({
   engine = null,
   askMatch = askMatchQuestion,
   generateAnswer = generateMatchAnswer,
-  checkAskRateLimit = consumeAskRateLimit
+  checkAskRateLimit = consumeAskRateLimit,
+  operationQueue = matchOperationQueue
 } = {}) {
   const routes = Router();
 
@@ -186,29 +199,47 @@ export function makeMatchRoutes({
     try {
       const { id } = req.params;
       if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
-      if (!isPredictionRange(req.body?.predictedRange)) {
-        return res.status(400).json({ error: 'predictedRange must be one of 0-5, 6-10, 11-15, or 16+.' });
+      const { innings, over, bucket } = req.body ?? {};
+      if (!Number.isInteger(innings) || innings < 1) {
+        return res.status(400).json({ error: 'innings must be a positive integer.' });
+      }
+      if (!Number.isInteger(over) || over < 0) {
+        return res.status(400).json({ error: 'over must be a non-negative integer.' });
+      }
+      if (!isPredictionBucket(bucket)) {
+        return res.status(400).json({ error: 'bucket must be one of 0-5, 6-10, or 11+.' });
       }
 
-      const target = await getActivePredictionTarget(models, id);
-      if (target.kind === 'missing') return res.status(404).json({ error: 'Match not found.' });
-      if (target.kind === 'inactive') return res.status(409).json({ error: 'Predictions are closed for this match.' });
-
-      try {
-        const prediction = await models.Prediction.create({
-          userId: userIdOf(req.user),
-          matchId: id,
-          innings: target.innings,
-          over: target.over,
-          predictedRange: req.body.predictedRange
-        });
-        return res.status(201).json({ prediction: publicPrediction(prediction) });
-      } catch (error) {
-        if (isDuplicateKey(error)) {
-          return res.status(409).json({ error: 'A prediction already exists for this match, innings, and over.' });
+      const result = await operationQueue.run(id, async () => {
+        const target = await getActivePredictionTarget(models, id);
+        if (target.kind === 'missing') return { status: 404, error: 'Match not found.' };
+        if (target.kind === 'inactive') return { status: 409, error: 'Predictions are closed for this match.' };
+        if (innings !== target.innings || over !== target.over) {
+          return { status: 409, error: 'Prediction target does not match the current upcoming over.' };
         }
-        throw error;
-      }
+
+        const overStarted = await models.Ball.exists({ matchId: id, innings, over });
+        if (overStarted) return { status: 409, error: 'This over has started; the prediction is locked.' };
+
+        try {
+          const prediction = await models.Prediction.create({
+            userId: userIdOf(req.user),
+            matchId: id,
+            innings,
+            over,
+            bucket
+          });
+          return { status: 201, prediction };
+        } catch (error) {
+          if (isDuplicateKey(error)) {
+            return { status: 409, error: 'A prediction already exists for this match, innings, and over.' };
+          }
+          throw error;
+        }
+      });
+
+      if (result.error) return res.status(result.status).json({ error: result.error });
+      return res.status(result.status).json({ prediction: publicPrediction(result.prediction) });
     } catch (error) {
       return next(error);
     }
@@ -221,32 +252,47 @@ export function makeMatchRoutes({
       if (!mongoose.isObjectIdOrHexString(predictionId)) {
         return res.status(400).json({ error: 'Invalid prediction id.' });
       }
-      if (!isPredictionRange(req.body?.predictedRange)) {
-        return res.status(400).json({ error: 'predictedRange must be one of 0-5, 6-10, 11-15, or 16+.' });
+      const hasBucket = Object.hasOwn(req.body ?? {}, 'bucket');
+      const hasLegacyRange = Object.hasOwn(req.body ?? {}, 'predictedRange');
+      if (hasBucket === hasLegacyRange ||
+        (hasBucket && !isPredictionBucket(req.body.bucket)) ||
+        (hasLegacyRange && !isLegacyPredictionRange(req.body.predictedRange))) {
+        return res.status(400).json({ error: 'Provide either a supported bucket or a legacy predictedRange.' });
       }
 
-      const prediction = await models.Prediction.findById(predictionId);
-      if (!prediction || prediction.matchId !== id || String(prediction.userId) !== String(userIdOf(req.user))) {
-        return res.status(404).json({ error: 'Prediction not found.' });
-      }
+      const result = await operationQueue.run(id, async () => {
+        const prediction = await models.Prediction.findById(predictionId);
+        if (!prediction || prediction.matchId !== id || String(prediction.userId) !== String(userIdOf(req.user))) {
+          return { status: 404, error: 'Prediction not found.' };
+        }
 
-      const target = await getActivePredictionTarget(models, id);
-      if (target.kind === 'missing') return res.status(404).json({ error: 'Match not found.' });
-      if (target.kind === 'inactive') return res.status(409).json({ error: 'Predictions are closed for this match.' });
-      if (prediction.status !== 'pending' || prediction.innings !== target.innings || prediction.over !== target.over) {
-        return res.status(409).json({ error: 'This over has started; the prediction can no longer be edited.' });
-      }
+        const target = await getActivePredictionTarget(models, id);
+        if (target.kind === 'missing') return { status: 404, error: 'Match not found.' };
+        if (target.kind === 'inactive') return { status: 409, error: 'Predictions are closed for this match.' };
+        if (prediction.status !== 'pending' || prediction.innings !== target.innings || prediction.over !== target.over) {
+          return { status: 409, error: 'This over has started; the prediction can no longer be edited.' };
+        }
 
-      const overStarted = await models.Ball.exists({
-        matchId: id,
-        innings: prediction.innings,
-        over: prediction.over
+        const overStarted = await models.Ball.exists({
+          matchId: id,
+          innings: prediction.innings,
+          over: prediction.over
+        });
+        if (overStarted) return { status: 409, error: 'This over has started; the prediction can no longer be edited.' };
+
+        if (hasBucket) {
+          prediction.bucket = req.body.bucket;
+          prediction.predictedRange = undefined;
+        } else {
+          prediction.bucket = undefined;
+          prediction.predictedRange = req.body.predictedRange;
+        }
+        await prediction.save();
+        return { status: 200, prediction };
       });
-      if (overStarted) return res.status(409).json({ error: 'This over has started; the prediction can no longer be edited.' });
 
-      prediction.predictedRange = req.body.predictedRange;
-      await prediction.save();
-      return res.json({ prediction: publicPrediction(prediction) });
+      if (result.error) return res.status(result.status).json({ error: result.error });
+      return res.status(result.status).json({ prediction: publicPrediction(result.prediction) });
     } catch (error) {
       return next(error);
     }
