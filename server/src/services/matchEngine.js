@@ -1,7 +1,9 @@
 import { MatchCounter } from '../models/MatchCounter.js';
 import { Ball } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
+import { Prediction } from '../models/Prediction.js';
 import { getScore } from './scoreService.js';
+import { isLegalDelivery, scoreCompletedOver } from './predictionService.js';
 import { allocateNextSequence } from './sequenceService.js';
 
 const outcomes = [
@@ -21,7 +23,7 @@ const bowlers = ['D. Chahar', 'M. Pathirana', 'R. Jadeja'];
 let activeLoopOwner = null;
 
 export function createMatchEngine({
-  models = { Ball, MatchCounter, Match },
+  models = { Ball, MatchCounter, Match, Prediction },
   publish = () => {},
   random = Math.random,
   clock = () => new Date(),
@@ -38,6 +40,7 @@ export function createMatchEngine({
   let loopGeneration = 0;
   let cursor = 0;
   let tail = Promise.resolve();
+  const scoringTasks = new Set();
 
   async function deliver() {
     const match = await models.Match.findOne({ matchId: 'demo' });
@@ -69,6 +72,24 @@ export function createMatchEngine({
     const ball = stored.toObject ? stored.toObject() : stored;
     const event = { type: 'ball', seq: ball.seq, ball, score: await getScore(models, 'demo') };
     publish('demo', event);
+
+    // Launch scoring only on a legal delivery that can complete an over. The
+    // service verifies the persisted six-ball count; its work never delays the
+    // WebSocket publish or the next simulator delivery.
+    if (models.Prediction && isLegalDelivery(ball) && score.legalBalls % 6 === 5) {
+      let scoringTask;
+      scoringTask = Promise.resolve()
+        .then(() => scoreCompletedOver(models, {
+          matchId: ball.matchId,
+          innings: ball.innings,
+          over: ball.over
+        }))
+        .catch(error => {
+          console.error('Prediction scoring failed:', error.message);
+        })
+        .finally(() => scoringTasks.delete(scoringTask));
+      scoringTasks.add(scoringTask);
+    }
     return event;
   }
 
@@ -105,5 +126,11 @@ export function createMatchEngine({
     }
   }
 
-  return { deliver: enqueue, start, stop, isRunning: () => running };
+  return {
+    deliver: enqueue,
+    start,
+    stop,
+    isRunning: () => running,
+    waitForScoring: () => Promise.allSettled([...scoringTasks])
+  };
 }

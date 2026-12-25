@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createMatchEngine } from '../src/services/matchEngine.js';
 import { getScore } from '../src/services/scoreService.js';
 import { allocateNextSequence } from '../src/services/sequenceService.js';
 function createModels() {
-  const state = { balls: [], seq: 0, match: { matchId: 'demo', innings: 1, save: async function () {} } };
+  const state = { balls: [], predictions: [], seq: 0, match: { matchId: 'demo', innings: 1, save: async function () {} } };
   const models = {
     state,
     Match: {
@@ -23,6 +23,15 @@ function createModels() {
         return ball;
       },
       find: ({ matchId, innings }) => ({ sort: () => ({ lean: async () => state.balls.filter(ball => ball.matchId === matchId && ball.innings === innings).sort((a, b) => a.seq - b.seq) }) })
+    },
+    Prediction: {
+      find: query => ({ lean: async () => state.predictions.filter(row => row.matchId === query.matchId && row.innings === query.innings && row.over === query.over && row.status === query.status) }),
+      updateOne: async (query, update) => {
+        const row = state.predictions.find(item => item._id === query._id && item.status === query.status);
+        if (!row) return { modifiedCount: 0 };
+        Object.assign(row, update.$set);
+        return { modifiedCount: 1 };
+      }
     }
   };
   return models;
@@ -43,6 +52,29 @@ describe('automatic demo simulator', () => {
     expect(models.state.balls[3]).toMatchObject({ extraType: 'wide', extras: 1, totalRuns: 1, legal: false });
     expect(models.state.balls[6]).toMatchObject({ extraType: 'no-ball', extras: 1, totalRuns: 2, legal: false });
     expect(models.state.balls[7]).toMatchObject({ wicket: true, legal: true });
+  });
+
+  it('scores an over after the sixth legal delivery and includes illegal-extra runs', async () => {
+    const models = createModels();
+    models.state.predictions.push({ _id: 'p1', userId: 'fan1', matchId: 'demo', innings: 1, over: 0, predictedRange: '16+', points: 0, status: 'pending', actualRuns: null });
+    const engine = createMatchEngine({ models, random: () => 0 });
+    for (let index = 0; index < 8; index += 1) await engine.deliver();
+    await engine.waitForScoring();
+    expect(models.state.predictions[0]).toMatchObject({ actualRuns: 16, points: 10, status: 'scored' });
+  });
+
+  it('contains scoring errors without breaking publication or later deliveries', async () => {
+    const models = createModels();
+    models.Prediction.find = () => { throw new Error('prediction store unavailable'); };
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const published = [];
+    const engine = createMatchEngine({ models, random: () => 0, publish: (_matchId, event) => published.push(event) });
+    for (let index = 0; index < 8; index += 1) await engine.deliver();
+    await engine.waitForScoring();
+    const next = await engine.deliver();
+    errorLog.mockRestore();
+    expect(published).toHaveLength(9);
+    expect(next.seq).toBe(9);
   });
 
   it('starts one automatic loop and ignores repeated starts', async () => {
