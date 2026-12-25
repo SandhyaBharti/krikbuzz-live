@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
-    "build": "vite build"
+    "build": "vite build",
+    "test": "node --test src/predictions/predictionState.test.js"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.0.0",
