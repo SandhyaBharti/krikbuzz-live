@@ -7,12 +7,56 @@ import { Prediction } from '../models/Prediction.js';
 import { User } from '../models/User.js';
 import { getScore } from '../services/scoreService.js';
 import { getLeaderboard } from '../services/leaderboardService.js';
+import { askMatchQuestion } from '../services/askMatchService.js';
+import { generateMatchAnswer, GeminiServiceError } from '../services/geminiService.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PREDICTION_RANGES = new Set(['0-5', '6-10', '11-15', '16+']);
 const ILLEGAL_EXTRA_TYPES = new Set(['wide', 'no-ball']);
 const T20_MAX_LEGAL_BALLS = 20 * 6;
+const ASK_QUESTION_MAX_LENGTH = 500;
+
+const GEMINI_ERROR_RESPONSES = Object.freeze({
+  INVALID_QUESTION: { status: 400, message: 'The question is invalid.' },
+  CONTEXT_TOO_LARGE: { status: 400, message: 'The question exceeds the supported size.' },
+  TIMEOUT: { status: 504, message: 'Ask Match timed out. Please try again.' },
+  NETWORK_ERROR: { status: 502, message: 'Ask Match is temporarily unavailable.' },
+  PROVIDER_ERROR: { status: 502, message: 'Ask Match is temporarily unavailable.' },
+  API_KEY_MISSING: { status: 502, message: 'Ask Match is temporarily unavailable.' },
+  INVALID_MODEL: { status: 502, message: 'Ask Match is temporarily unavailable.' },
+  INVALID_CONTEXT: { status: 502, message: 'Ask Match is temporarily unavailable.' },
+  INVALID_RESPONSE: { status: 502, message: 'Ask Match is temporarily unavailable.' },
+  EMPTY_RESPONSE: { status: 502, message: 'Ask Match is temporarily unavailable.' }
+});
+
+/** Create a fixed-window Ask Match limiter. `now` can be injected in tests. */
+export function createAskRateLimiter({ now = Date.now, maxRequests = 10, windowMs = 60_000 } = {}) {
+  const userWindows = new Map();
+
+  return userId => {
+    const currentTime = now();
+    for (const [key, window] of userWindows) {
+      if (currentTime >= window.resetAt) userWindows.delete(key);
+    }
+
+    const key = String(userId);
+    let window = userWindows.get(key);
+    if (!window || currentTime >= window.resetAt) {
+      window = { count: 0, resetAt: currentTime + windowMs };
+      userWindows.set(key, window);
+    }
+
+    if (window.count >= maxRequests) {
+      return Math.max(1, Math.ceil((window.resetAt - currentTime) / 1000));
+    }
+
+    window.count += 1;
+    return null;
+  };
+}
+
+const consumeAskRateLimit = createAskRateLimiter();
 
 function parseSince(value) {
   if (value === undefined) return 0;
@@ -74,7 +118,13 @@ function isDuplicateKey(error) {
   return error?.code === 11000;
 }
 
-export function makeMatchRoutes({ models = { Match, Ball, MatchCounter, Prediction, User }, engine = null } = {}) {
+export function makeMatchRoutes({
+  models = { Match, Ball, MatchCounter, Prediction, User },
+  engine = null,
+  askMatch = askMatchQuestion,
+  generateAnswer = generateMatchAnswer,
+  checkAskRateLimit = consumeAskRateLimit
+} = {}) {
   const routes = Router();
 
   routes.get('/', async (req, res, next) => {
@@ -215,6 +265,50 @@ export function makeMatchRoutes({ models = { Match, Ball, MatchCounter, Predicti
       return res.json({ predictions: predictions.map(publicPrediction) });
     } catch (error) {
       return next(error);
+    }
+  });
+
+  routes.post('/:id/ask', requireAuth, async (req, res, next) => {
+    const { id } = req.params;
+    const { question } = req.body ?? {};
+    if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+    if (typeof question !== 'string' || question.trim().length === 0 || question.length > ASK_QUESTION_MAX_LENGTH) {
+      return res.status(400).json({ error: 'question must be a non-empty string of at most 500 characters.' });
+    }
+
+    const retryAfter = checkAskRateLimit(req.user._id);
+    if (retryAfter !== null) {
+      res.set('Retry-After', String(retryAfter));
+      return res.status(429).json({ error: 'ASK_RATE_LIMITED', message: 'Too many Ask Match requests. Please try again later.' });
+    }
+
+    try {
+      const deterministicResult = await askMatch(models, { matchId: id, question });
+      if (deterministicResult?.reason === 'match_not_found') {
+        return res.status(404).json({
+          supported: false,
+          answer: deterministicResult.answer,
+          error: 'MATCH_NOT_FOUND'
+        });
+      }
+      if (deterministicResult?.supported !== true) {
+        return res.json({ supported: false, answer: deterministicResult?.answer ?? 'This question is not supported.' });
+      }
+
+      const answer = await generateAnswer({ question, matchContext: deterministicResult });
+      return res.json({ supported: true, answer });
+    } catch (error) {
+      if (!(error instanceof GeminiServiceError)) return next(error);
+
+      const mapped = GEMINI_ERROR_RESPONSES[error.code] ?? {
+        status: 502,
+        message: 'Ask Match is temporarily unavailable.'
+      };
+      return res.status(mapped.status).json({
+        supported: false,
+        answer: mapped.message,
+        error: GEMINI_ERROR_RESPONSES[error.code] ? error.code : 'GEMINI_ERROR'
+      });
     }
   });
 
