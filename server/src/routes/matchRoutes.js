@@ -4,7 +4,9 @@ import { Match } from '../models/Match.js';
 import { Ball } from '../models/Ball.js';
 import { MatchCounter } from '../models/MatchCounter.js';
 import { Prediction } from '../models/Prediction.js';
+import { User } from '../models/User.js';
 import { getScore } from '../services/scoreService.js';
+import { getLeaderboard } from '../services/leaderboardService.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -72,7 +74,7 @@ function isDuplicateKey(error) {
   return error?.code === 11000;
 }
 
-export function makeMatchRoutes({ models = { Match, Ball, MatchCounter, Prediction }, engine = null } = {}) {
+export function makeMatchRoutes({ models = { Match, Ball, MatchCounter, Prediction, User }, engine = null } = {}) {
   const routes = Router();
 
   routes.get('/', async (req, res, next) => {
@@ -111,6 +113,20 @@ export function makeMatchRoutes({ models = { Match, Ball, MatchCounter, Predicti
         .sort({ seq: 1 })
         .lean();
       return res.json({ balls });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  routes.get('/:id/leaderboard', requireAuth, async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+      const matchExists = await models.Match.exists({ matchId: id });
+      if (!matchExists) return res.status(404).json({ error: 'Match not found.' });
+
+      const leaderboard = await getLeaderboard({ Prediction: models.Prediction, User: models.User ?? User }, id);
+      return res.json({ success: true, matchId: id, leaderboard });
     } catch (error) {
       return next(error);
     }
