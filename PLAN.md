@@ -138,3 +138,13 @@ Verification status
 - Public payload fields and private-data exclusion: OUTSTANDING
 - WebSocket chat-write restrictions: OUTSTANDING
 - Ball event and replay compatibility for this policy: OUTSTANDING
+
+### Task 9.8 — Production frontend deployment
+
+Deploy the Vite client with Vercel's root directory set to `client`, build command `npm run build`, and output directory `dist`. The client rewrite serves `index.html` for React Router routes.
+
+Set `VITE_API_URL` to the Render HTTPS service URL followed by `/api` and `VITE_WS_URL` to its WSS URL followed by `/ws`. Production builds require both values and reject loopback addresses. Local development defaults remain `http://localhost:4000/api` and `ws://localhost:4000/ws`.
+
+Set the backend's `CLIENT_ORIGIN` to the deployed Vercel origin. Run a single simulator-owning Render service with the production database and server-side environment configured separately. Never put server credentials in Vite variables.
+
+Local verification uses non-routable example URLs. Live Render, Vercel and Atlas integration remains to be verified after deployment.

@@ -2,6 +2,7 @@ import React,{useEffect,useState} from 'react';
 import {BrowserRouter,Link,Route,Routes,useNavigate} from 'react-router-dom';
 import {Activity,ArrowRight,LogOut,Radio,Shield,Wifi} from 'lucide-react';
 import api from './api/client';
+import { resolveDeploymentUrls } from './config/deploymentUrls.js';
 import PredictionPanel from './predictions/PredictionPanel';
 import AskMatchPanel from './ask/AskMatchPanel';
 import FanChatPanel from './chat/FanChatPanel';
@@ -17,7 +18,7 @@ function Dashboard({user}){
 
   function connect(matchId) {
     if (cancelled) return;
-    const base = import.meta.env.VITE_WS_URL || 'ws://localhost:4000/ws';
+    const base = resolveDeploymentUrls(import.meta.env, import.meta.env.PROD).wsUrl;
     const url = new URL(base);
     url.searchParams.set('matchId', matchId);
     url.searchParams.set('since', String(lastSeq.current));
