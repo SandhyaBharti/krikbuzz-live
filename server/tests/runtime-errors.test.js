@@ -11,7 +11,7 @@ import { createApp } from '../src/app.js';
 const secret = 'runtime-errors-test-secret-long-enough';
 const subject = '507f1f77bcf86cd799439011';
 const app = createApp();
-const token = options => jwt.sign({}, secret, { subject, ...options });
+const token = options => jwt.sign({}, secret, { subject, issuer: 'krikbuzz-live', audience: 'krikbuzz-client', ...options });
 
 beforeEach(() => {
   vi.clearAllMocks();

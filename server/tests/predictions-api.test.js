@@ -12,7 +12,7 @@ import { makeMatchRoutes } from '../src/routes/matchRoutes.js';
 const secret = 'prediction-api-test-secret-long-enough';
 const fanId = new mongoose.Types.ObjectId();
 const otherId = new mongoose.Types.ObjectId();
-const fanToken = jwt.sign({}, secret, { subject: String(fanId) });
+const fanToken = jwt.sign({}, secret, { subject: String(fanId), issuer: 'krikbuzz-live', audience: 'krikbuzz-client' });
 const officialBody = (bucket = '0-5', overrides = {}) => ({ innings: 1, over: 0, bucket, ...overrides });
 
 function createHarness({ match = { matchId: 'demo', status: 'live', format: 'T20', innings: 1 }, balls = [], predictions = [] } = {}) {

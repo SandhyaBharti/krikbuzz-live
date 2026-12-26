@@ -18,7 +18,7 @@ const deterministicResult = {
 };
 
 function tokenFor(userId) {
-  return jwt.sign({}, secret, { subject: String(userId) });
+  return jwt.sign({}, secret, { subject: String(userId), issuer: 'krikbuzz-live', audience: 'krikbuzz-client' });
 }
 
 function authorized(req, userId) {

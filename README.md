@@ -26,3 +26,13 @@ The server seeds match `demo`, then writes a simulated delivery every two second
 On connection the WebSocket server registers the client in replay-buffer mode before querying stored history. It sends replay in order, drains buffered live events above the replay high-water sequence, deduplicates by sequence, then switches the client to live mode. This closes the replay/subscription gap in the single-process hub.
 
 The current tests use an injected in-memory model adapter for business logic and raw WebSocket integration, so they do not require Atlas credentials. A real Atlas startup and DB-backed signup/live run still require your private connection string in `server/.env`.
+
+### Render backend — Task 9.11
+
+Create a **Web Service** with Root Directory `server`, Build Command `npm ci`, Start Command `npm start`, and Health Check Path `/api/health`. Run one backend instance because the simulator and operation queue are process-local. Use Node.js 20.19 or newer.
+
+The backend requires `MONGODB_URI` and `JWT_SECRET`. Configure `CLIENT_ORIGIN` for the deployed frontend. Render supplies `PORT`. Optional admin initialization uses `ADMIN_EMAIL` and `ADMIN_PASSWORD`. Ask Match and chat moderation use `GEMINI_API_KEY` and optionally `GEMINI_MODEL`. Keep server values out of frontend configuration.
+
+The native WebSocket path is `/ws`, on the same service as the API. The health endpoint returns application liveness and does not check ongoing database connectivity. Startup waits for the initial database connection.
+
+On SIGTERM or SIGINT, the service stops accepting work, drains simulator and replay operations, closes HTTP and WebSocket resources, then disconnects MongoDB. Shutdown has a ten-second deadline and exits unsuccessfully if cleanup fails or stalls. The database connection uses the system DNS configuration.

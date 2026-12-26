@@ -12,7 +12,7 @@ import { makeLeaderboardRoutes } from '../src/routes/leaderboardRoutes.js';
 
 const secret = 'leaderboard-test-secret-long-enough';
 const authUserId = new mongoose.Types.ObjectId();
-const token = jwt.sign({}, secret, { subject: String(authUserId) });
+const token = jwt.sign({}, secret, { subject: String(authUserId), issuer: 'krikbuzz-live', audience: 'krikbuzz-client' });
 
 function row(userId, matchId, points, status = 'scored') {
   return { userId, matchId, points, status };

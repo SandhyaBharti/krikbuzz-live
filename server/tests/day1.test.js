@@ -8,7 +8,18 @@ import {requireRole} from '../src/middleware/auth.js';import {createApp} from '.
 const app=createApp();function response(){return{statusCode:200,status(n){this.statusCode=n;return this},json(body){this.body=body;return this}}}
 beforeEach(()=>{vi.clearAllMocks();process.env.JWT_SECRET='test-secret-that-is-long-enough-for-jwt'});
 describe('Day 1 API',()=>{
- it('returns exact health contract',async()=>{const r=await request(app).get('/api/health');expect(r.status).toBe(200);expect(r.body).toEqual({status:'ok'})});
+ it('sets Helmet security headers on API responses',async()=>{
+  const r=await request(app).get('/api/health');
+  expect(r.status).toBe(200);
+  expect(r.headers['x-content-type-options']).toBe('nosniff');
+  expect(r.headers['x-frame-options']).toBe('SAMEORIGIN');
+  expect(r.headers['referrer-policy']).toBe('no-referrer');
+  expect(r.headers['x-powered-by']).toBeUndefined();
+ });
+ it('does not send a Content Security Policy header',async()=>{
+  const r=await request(app).get('/api/health');
+  expect(r.headers['content-security-policy']).toBeUndefined();
+ }); it('returns exact health contract',async()=>{const r=await request(app).get('/api/health');expect(r.status).toBe(200);expect(r.body).toEqual({status:'ok'})});
  it('rejects invalid signup before database access',async()=>{const r=await request(app).post('/api/auth/signup').send({email:'bad',password:'x',name:'A',role:'admin'});expect(r.status).toBe(400);expect(User.exists).not.toHaveBeenCalled()});
  it('rejects duplicate signup email',async()=>{User.exists.mockResolvedValue(true);const r=await request(app).post('/api/auth/signup').send({email:'fan@example.com',password:'safe-password-123',name:'Fan User',role:'admin'});expect(r.status).toBe(409)});
  it('requires a bearer token on protected routes',async()=>{const r=await request(app).get('/api/auth/me');expect(r.status).toBe(401)});

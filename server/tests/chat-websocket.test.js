@@ -4,9 +4,12 @@ import { once } from 'node:events';
 import WebSocket from 'ws';
 import { attachWebSocketHub } from '../src/realtime/websocketHub.js';
 
-async function openServer({ loadAfter = async () => [] } = {}) {
+async function openServer({ loadAfter = async () => [], allowedOrigins } = {}) {
   const server = createServer();
-  const hub = attachWebSocketHub(server, { loadAfter });
+  const hub = attachWebSocketHub(server, {
+    loadAfter,
+    ...(allowedOrigins ? { allowedOrigins } : {})
+  });
   server.listen(0);
   await once(server, 'listening');
   const base = `ws://127.0.0.1:${server.address().port}/ws`;
@@ -52,7 +55,7 @@ describe('chat WebSocket broadcast', () => {
     const started = new Promise(resolve => { replayStarted = resolve; });
     const { server, hub, base } = await openServer({
       loadAfter: (matchId, since) => {
-        if (matchId !== 'demo') return Promise.resolve([]);
+        if (matchId !== 'demo' || since > 0) return Promise.resolve([]);
         replayStarted();
         return new Promise(resolve => { resolveReplay = resolve; });
       }
@@ -130,5 +133,69 @@ describe('chat WebSocket broadcast', () => {
     expect(hub.publishChat('demo', null)).toBe(false);
     expect(events).toEqual([]);
     await closeServer(server, hub, ws);
+  });
+  it('accepts a WebSocket connection from an allowed browser origin', async () => {
+    const allowedOrigins = new Set(['https://frontend.example']);
+    const { server, hub, base } = await openServer({ allowedOrigins });
+    const ws = new WebSocket(base, { origin: 'https://frontend.example' });
+
+    try {
+      await once(ws, 'open');
+      await vi.waitFor(() => expect(hub.clientCount('demo')).toBe(1));
+    } finally {
+      await closeServer(server, hub, ws);
+    }
+  });
+
+  it('rejects a WebSocket connection from an unapproved browser origin with HTTP 403', async () => {
+    const allowedOrigins = new Set(['https://frontend.example']);
+    const { server, hub, base } = await openServer({ allowedOrigins });
+    const ws = new WebSocket(base, { origin: 'https://unapproved.example' });
+
+    try {
+      const statusCode = await new Promise((resolve, reject) => {
+        ws.once('unexpected-response', (request, response) => {
+          response.resume();
+          resolve(response.statusCode);
+        });
+        ws.once('open', () => reject(new Error('Unapproved Origin was accepted.')));
+        ws.once('error', error => reject(error));
+      });
+
+      expect(statusCode).toBe(403);
+      expect(hub.clientCount('demo')).toBe(0);
+    } finally {
+      await closeServer(server, hub, ws);
+    }
+  });
+
+  it('allows a WebSocket client with no Origin header', async () => {
+    const allowedOrigins = new Set(['https://frontend.example']);
+    const { server, hub, base } = await openServer({ allowedOrigins });
+    const ws = new WebSocket(base);
+
+    try {
+      await once(ws, 'open');
+      await vi.waitFor(() => expect(hub.clientCount('demo')).toBe(1));
+    } finally {
+      await closeServer(server, hub, ws);
+    }
+  });
+
+  it('rejects malformed upgrade URLs without crashing the server', async () => {
+    const { server, hub } = await openServer();
+    const socket = { destroy: vi.fn(), write: vi.fn() };
+
+    try {
+      server.emit('upgrade', {
+        url: 'http://[invalid',
+        headers: {}
+      }, socket, Buffer.alloc(0));
+
+      expect(socket.destroy).toHaveBeenCalledOnce();
+      expect(socket.write).not.toHaveBeenCalled();
+    } finally {
+      await closeServer(server, hub);
+    }
   });
 });

@@ -32,7 +32,7 @@ describe('manual simulation after completion', () => {
     const publish = vi.fn();
     const engine = createMatchEngine({ models, publish });
     const app = createApp({ matchRoutes: makeMatchRoutes({ models, engine }) });
-    const token = jwt.sign({}, secret, { subject: String(adminId) });
+    const token = jwt.sign({}, secret, { subject: String(adminId), issuer: 'krikbuzz-live', audience: 'krikbuzz-client' });
     const response = await request(app).post('/api/matches/demo/simulate')
       .set('Authorization', `Bearer ${token}`);
     expect(response.status).toBe(409);

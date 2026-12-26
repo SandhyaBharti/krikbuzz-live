@@ -1,4 +1,5 @@
 import { WebSocketServer } from 'ws';
+import { isAllowedOrigin, getAllowedOrigins } from '../config/allowedOrigins.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
@@ -29,16 +30,35 @@ function sanitizeChatMessage(matchId, message) {
   };
 }
 
-export function attachWebSocketHub(server, { loadAfter } = {}) {
+export function attachWebSocketHub(server, { loadAfter, allowedOrigins = getAllowedOrigins() } = {}) {
   if (typeof loadAfter !== 'function') {
     throw new TypeError('WebSocket hub requires a loadAfter(matchId, since) function.');
   }
 
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
   const clients = new Map();
+  const drains = new Set();
+  let closing = false;
+  let closePromise;
 
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url, 'http://localhost');
+    if (closing) return socket.destroy();
+
+    const origin = req.headers.origin;
+    if (origin !== undefined && !isAllowedOrigin(origin, allowedOrigins)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    let url;
+    try {
+      url = new URL(req.url, 'http://localhost');
+    } catch {
+      socket.destroy();
+      return;
+    }
+
     if (url.pathname !== '/ws') return socket.destroy();
     wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
   });
@@ -51,11 +71,11 @@ export function attachWebSocketHub(server, { loadAfter } = {}) {
   }
 
   function drain(subscriber) {
-    if (subscriber.draining || subscriber.ws.readyState !== 1) return;
+    if (closing || subscriber.draining || subscriber.ws.readyState !== 1) return;
     subscriber.draining = true;
 
-    (async () => {
-      while (subscriber.ws.readyState === 1) {
+    const task = (async () => {
+      while (!closing && subscriber.ws.readyState === 1) {
         // Registering before this first read closes the replay/subscription gap.
         // While this read is pending, published balls are added to pending too.
         const persisted = await loadAfter(subscriber.matchId, subscriber.lastSeq);
@@ -77,8 +97,10 @@ export function attachWebSocketHub(server, { loadAfter } = {}) {
       console.error('WebSocket replay failed:', error.message);
     }).finally(() => {
       subscriber.draining = false;
-      if (subscriber.pending.size > 0 && subscriber.ws.readyState === 1) drain(subscriber);
+      drains.delete(task);
+      if (!closing && subscriber.pending.size > 0 && subscriber.ws.readyState === 1) drain(subscriber);
     });
+    drains.add(task);
   }
 
   wss.on('connection', (ws, req) => {
@@ -124,11 +146,19 @@ export function attachWebSocketHub(server, { loadAfter } = {}) {
     return true;
   }
 
-  async function close() {
-    for (const subscribers of clients.values()) {
-      for (const subscriber of subscribers) subscriber.ws.close();
-    }
-    await new Promise(resolve => wss.close(() => resolve()));
+  function close() {
+    if (closePromise) return closePromise;
+    closing = true;
+    closePromise = (async () => {
+      for (const subscribers of clients.values()) {
+        for (const subscriber of subscribers) subscriber.ws.close();
+      }
+      await Promise.all([
+        new Promise((resolve, reject) => wss.close(error => error ? reject(error) : resolve())),
+        ...drains
+      ]);
+    })();
+    return closePromise;
   }
 
   return { wss, publish, publishChat, close, clientCount: matchId => clients.get(matchId)?.size || 0 };

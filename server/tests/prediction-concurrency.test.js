@@ -13,7 +13,7 @@ import { createMatchOperationQueue } from '../src/services/matchOperationQueue.j
 
 const secret = 'prediction-concurrency-test-secret-long-enough';
 const fanId = new mongoose.Types.ObjectId();
-const token = jwt.sign({}, secret, { subject: String(fanId) });
+const token = jwt.sign({}, secret, { subject: String(fanId), issuer: 'krikbuzz-live', audience: 'krikbuzz-client' });
 
 function deferred() {
   let resolve;

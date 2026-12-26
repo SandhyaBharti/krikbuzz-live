@@ -38,6 +38,7 @@ export function createMatchEngine({
   const cadenceMs = Math.min(Math.max(intervalMs, 1), 2500);
   const owner = Symbol('demo-simulator');
   let running = false;
+  let closing = false;
   let timer = null;
   let loopGeneration = 0;
   let cursor = 0;
@@ -144,13 +145,14 @@ export function createMatchEngine({
   }
 
   function enqueue() {
+    if (closing) return Promise.reject(new Error('Simulator is shutting down.'));
     const result = operationQueue.run('demo', deliver);
     tail = result.catch(error => console.error('Ball simulator delivery failed:', error.message));
     return result;
   }
 
   function start() {
-    if (running || (activeLoopOwner && activeLoopOwner !== owner)) return false;
+    if (closing || running || (activeLoopOwner && activeLoopOwner !== owner)) return false;
     running = true;
     activeLoopOwner = owner;
     const generation = ++loopGeneration;
@@ -170,16 +172,21 @@ export function createMatchEngine({
     loopGeneration += 1;
     if (timer) clearTimeout(timer);
     timer = null;
-    if (activeLoopOwner === owner) {
-      await tail;
-      if (activeLoopOwner === owner) activeLoopOwner = null;
-    }
+    await tail;
+    if (activeLoopOwner === owner) activeLoopOwner = null;
+  }
+
+  async function shutdown() {
+    closing = true;
+    await stop();
+    await Promise.allSettled([...scoringTasks]);
   }
 
   return {
     deliver: enqueue,
     start,
     stop,
+    shutdown,
     isRunning: () => running,
     waitForScoring: () => Promise.allSettled([...scoringTasks])
   };

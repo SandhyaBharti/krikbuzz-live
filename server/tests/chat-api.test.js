@@ -14,7 +14,7 @@ const fanId = new mongoose.Types.ObjectId();
 const otherId = new mongoose.Types.ObjectId();
 
 function tokenFor(id) {
-  return jwt.sign({}, secret, { subject: String(id) });
+  return jwt.sign({}, secret, { subject: String(id), issuer: 'krikbuzz-live', audience: 'krikbuzz-client' });
 }
 
 function auth(req, id = fanId) {

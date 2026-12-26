@@ -285,3 +285,29 @@ describe('automatic demo simulator', () => {
   });
 });
 
+
+it('shutdown drains an in-flight delivery and rejects new simulator work', async () => {
+  const models = createModels();
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const create = models.Ball.create;
+  models.Ball.create = async ball => {
+    entered();
+    await gate;
+    return create(ball);
+  };
+  const engine = createMatchEngine({ models });
+  const delivery = engine.deliver();
+  await started;
+  let stopped = false;
+  const shutdown = engine.shutdown().then(() => { stopped = true; });
+  expect(engine.start()).toBe(false);
+  await expect(engine.deliver()).rejects.toThrow('shutting down');
+  expect(stopped).toBe(false);
+  release();
+  await delivery;
+  await shutdown;
+  expect(models.state.balls).toHaveLength(1);
+  expect(stopped).toBe(true);
+});

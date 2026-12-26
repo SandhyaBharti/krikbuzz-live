@@ -7,7 +7,15 @@ export async function requireAuth(req, res, next) {
 
   let payload;
   try {
-    payload = jwt.verify(token, process.env.JWT_SECRET);
+    if (typeof process.env.JWT_SECRET !== 'string' || process.env.JWT_SECRET.length < 32) {
+      return res.status(401).json({ error: 'Invalid or expired token.' });
+    }
+
+    payload = jwt.verify(token, process.env.JWT_SECRET, {
+      algorithms: ['HS256'],
+      issuer: 'krikbuzz-live',
+      audience: 'krikbuzz-client'
+    });
   } catch {
     return res.status(401).json({ error: 'Invalid or expired token.' });
   }
