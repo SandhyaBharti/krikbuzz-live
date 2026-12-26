@@ -101,7 +101,7 @@ export default function AskMatchPanel({ matchId, user }) {
                 ) : (
                   <div className="max-w-[90%] rounded-2xl rounded-bl-sm border border-white/10 bg-[#101f17] px-4 py-3 text-sm leading-6 text-slate-200 sm:max-w-[80%]" aria-live="polite">
                     <p className="mb-1 font-mono text-[9px] tracking-wider text-slate-400">
-                      {message.supported ? 'AI EXPLANATION · MATCH DATA' : 'MATCH DATA · UNSUPPORTED'}
+                      {message.supported ? 'MATCH DATA' : 'MATCH DATA · UNSUPPORTED'}
                     </p>
                     <p className="whitespace-pre-wrap break-words">{message.answer}</p>
                   </div>

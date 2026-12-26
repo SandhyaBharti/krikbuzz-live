@@ -90,6 +90,21 @@ describe('deterministic Ask the Match service', () => {
     expect(Ball.aggregate.mock.calls[0][0][0]).toEqual({ $match: { matchId: 'demo', innings: 1 } });
   });
 
+  it.each([
+    'Who is the top scorer?',
+    'who is the top scorer',
+    'WHO IS THE TOP SCORER?!'
+  ])('recognizes top-scorer wording %s', async question => {
+    const { models } = createModels({ balls: [
+      ball(1, { batter: 'A. Batter', batterRuns: 4 }),
+      ball(2, { batter: 'B. Batter', batterRuns: 2 })
+    ] });
+    const result = await askMatchQuestion(models, { matchId: 'demo', question });
+    expect(result).toEqual({
+      supported: true, answer: 'Top scorer in innings 1: A. Batter with 4 batter runs.', source: 'match_data'
+    });
+  });
+
   it('reports tied top scorers in stable alphabetical order', async () => {
     const balls = [
       ball(1, { batter: 'Z. Batter', batterRuns: 4 }),

@@ -158,3 +158,13 @@ The backend requires `MONGODB_URI` and `JWT_SECRET`. Configure `CLIENT_ORIGIN` f
 The native WebSocket path is `/ws`, on the same service as the API. The health endpoint returns application liveness and does not check ongoing database connectivity. Startup waits for the initial database connection.
 
 On SIGTERM or SIGINT, the service stops accepting work, drains simulator and replay operations, closes HTTP and WebSocket resources, then disconnects MongoDB. Shutdown has a ten-second deadline and exits unsuccessfully if cleanup fails or stalls. The database connection uses the system DNS configuration.
+
+### Final submission checklist
+
+- [x] Inspect the current architecture and simulator lifecycle.
+- [x] Cover Ask Match intent, stored-data calculations and missing-Gemini fallback with local functional tests.
+- [ ] Verify Ask Match with an isolated database and configured Gemini when available.
+- [ ] Complete the fan profile and responsive interface.
+- [ ] Verify the match centre, predictions, chat and leaderboard end to end.
+- [ ] Complete independent security and authorization review.
+- [ ] Run final builds and review the release before publishing.

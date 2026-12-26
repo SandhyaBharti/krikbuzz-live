@@ -528,7 +528,16 @@ export function makeMatchRoutes({
         return res.json({ supported: false, answer: deterministicResult?.answer ?? 'This question is not supported.' });
       }
 
-      const answer = await generateAnswer({ question, matchContext: deterministicResult });
+      let answer;
+      try {
+        answer = await generateAnswer({ question, matchContext: deterministicResult });
+      } catch (error) {
+        // The verified match-data answer is available even without an AI explanation.
+        if (error instanceof GeminiServiceError && error.code === 'API_KEY_MISSING') {
+          return res.json({ supported: true, answer: deterministicResult.answer });
+        }
+        throw error;
+      }
       return res.json({ supported: true, answer });
     } catch (error) {
       if (!(error instanceof GeminiServiceError)) return next(error);

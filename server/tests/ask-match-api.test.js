@@ -139,6 +139,19 @@ describe('POST /api/matches/:id/ask', () => {
     expect(calls).toEqual(['deterministic', 'gemini']);
   });
 
+  it('returns the persisted match-data answer when Gemini is not configured', async () => {
+    const harness = createHarness({
+      generateAnswer: vi.fn(async () => { throw new GeminiServiceError('API_KEY_MISSING'); })
+    });
+    const response = await authorized(request(harness.app).post('/api/matches/demo/ask'), harness.fanId)
+      .send({ question: 'Who is the top scorer?' });
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ supported: true, answer: deterministicResult.answer });
+    expect(harness.askMatch).toHaveBeenCalledWith(expect.anything(), {
+      matchId: 'demo', question: 'Who is the top scorer?'
+    });
+  });
+
   it('maps Gemini timeout to a safe 504 response', async () => {
     const harness = createHarness({ generateAnswer: vi.fn(async () => { throw new GeminiServiceError('TIMEOUT'); }) });
     const response = await authorized(request(harness.app).post('/api/matches/demo/ask'), harness.fanId)
