@@ -1,0 +1,134 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import WebSocket from 'ws';
+import { attachWebSocketHub } from '../src/realtime/websocketHub.js';
+
+async function openServer({ loadAfter = async () => [] } = {}) {
+  const server = createServer();
+  const hub = attachWebSocketHub(server, { loadAfter });
+  server.listen(0);
+  await once(server, 'listening');
+  const base = `ws://127.0.0.1:${server.address().port}/ws`;
+  return { server, hub, base };
+}
+
+async function closeServer(server, hub, ...sockets) {
+  for (const socket of sockets) if (socket.readyState < 2) socket.close();
+  await hub.close();
+  await new Promise(resolve => server.close(resolve));
+}
+
+describe('chat WebSocket broadcast', () => {
+  it('broadcasts chat only to subscribers of that match, outside the ball replay queue', async () => {
+    const { server, hub, base } = await openServer();
+    const demo = new WebSocket(`${base}?matchId=demo&since=0`);
+    const other = new WebSocket(`${base}?matchId=other&since=0`);
+    const demoEvents = [];
+    const otherEvents = [];
+    demo.on('message', data => demoEvents.push(JSON.parse(data)));
+    other.on('message', data => otherEvents.push(JSON.parse(data)));
+    await Promise.all([once(demo, 'open'), once(other, 'open')]);
+    await vi.waitFor(() => expect(hub.clientCount('demo')).toBe(1));
+
+    const message = {
+      id: 'chat-id', matchId: 'demo', user: { id: 'fan-id', name: 'Fan' },
+      text: 'Great over!', createdAt: '2026-01-01T00:00:00.000Z'
+    };
+    hub.publishChat('demo', message);
+    await vi.waitFor(() => expect(demoEvents).toEqual([{ type: 'chat', message }]));
+    expect(otherEvents).toEqual([]);
+
+    const ballEvent = { type: 'ball', seq: 1, ball: { seq: 1 }, score: { runs: 1 } };
+    hub.publish('demo', ballEvent);
+    await vi.waitFor(() => expect(demoEvents).toEqual([{ type: 'chat', message }, ballEvent]));
+    expect(otherEvents).toEqual([]);
+    await closeServer(server, hub, demo, other);
+  });
+
+  it('delivers chat during held ball replay without changing replay order', async () => {
+    let resolveReplay;
+    let replayStarted;
+    const started = new Promise(resolve => { replayStarted = resolve; });
+    const { server, hub, base } = await openServer({
+      loadAfter: (matchId, since) => {
+        if (matchId !== 'demo') return Promise.resolve([]);
+        replayStarted();
+        return new Promise(resolve => { resolveReplay = resolve; });
+      }
+    });
+    const demo = new WebSocket(`${base}?matchId=demo&since=0`);
+    const other = new WebSocket(`${base}?matchId=other&since=0`);
+    const demoEvents = [];
+    const otherEvents = [];
+    demo.on('message', data => demoEvents.push(JSON.parse(data)));
+    other.on('message', data => otherEvents.push(JSON.parse(data)));
+    await Promise.all([once(demo, 'open'), once(other, 'open')]);
+    await started;
+
+    const message = {
+      id: 'chat-id', matchId: 'demo', user: { id: 'fan-id', name: 'Fan' },
+      text: 'Live while replay waits', createdAt: '2026-01-01T00:00:00.000Z'
+    };
+    const firstBall = { type: 'ball', seq: 1, ball: { seq: 1 }, score: { runs: 1 } };
+    const liveBall = { type: 'ball', seq: 2, ball: { seq: 2 }, score: { runs: 2 } };
+
+    expect(hub.publishChat('demo', message)).toBe(true);
+    hub.publish('demo', liveBall);
+    await vi.waitFor(() => expect(demoEvents).toEqual([{ type: 'chat', message }]));
+    expect(otherEvents).toEqual([]);
+
+    resolveReplay([firstBall]);
+    await vi.waitFor(() => expect(demoEvents).toEqual([
+      { type: 'chat', message }, firstBall, liveBall
+    ]));
+    expect(demoEvents.filter(event => event.type === 'ball').map(event => event.seq)).toEqual([1, 2]);
+    expect(otherEvents).toEqual([]);
+    await closeServer(server, hub, demo, other);
+  });
+
+  it('strips private fields from chat payloads at the hub boundary', async () => {
+    const { server, hub, base } = await openServer();
+    const ws = new WebSocket(`${base}?matchId=demo&since=0`);
+    const events = [];
+    ws.on('message', data => events.push(JSON.parse(data)));
+    await once(ws, 'open');
+
+    const accepted = hub.publishChat('demo', {
+      id: 'chat-id', matchId: 'demo', email: 'private@example.test', passwordHash: 'secret', role: 'admin',
+      user: { id: 'fan-id', name: 'Fan', email: 'private@example.test', passwordHash: 'secret', role: 'admin' },
+      text: 'Safe chat text', createdAt: '2026-01-01T00:00:00.000Z', moderation: { allowed: true }
+    });
+    expect(accepted).toBe(true);
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0]).toEqual({
+      type: 'chat',
+      message: {
+        id: 'chat-id', matchId: 'demo', user: { id: 'fan-id', name: 'Fan' },
+        text: 'Safe chat text', createdAt: '2026-01-01T00:00:00.000Z'
+      }
+    });
+    expect(JSON.stringify(events)).not.toContain('private@example.test');
+    expect(JSON.stringify(events)).not.toContain('secret');
+    expect(JSON.stringify(events)).not.toContain('admin');
+    await closeServer(server, hub, ws);
+  });
+
+  it('drops malformed or cross-match chat payloads', async () => {
+    const { server, hub, base } = await openServer();
+    const ws = new WebSocket(`${base}?matchId=demo&since=0`);
+    const events = [];
+    ws.on('message', data => events.push(JSON.parse(data)));
+    await once(ws, 'open');
+    const validMessage = {
+      id: 'chat-id', matchId: 'demo', user: { id: 'fan-id', name: 'Fan' },
+      text: 'Safe chat text', createdAt: '2026-01-01T00:00:00.000Z'
+    };
+    expect(hub.publishChat('demo', { ...validMessage, matchId: 'other' })).toBe(false);
+    expect(hub.publishChat('demo', { ...validMessage, user: { name: 'No user id' } })).toBe(false);
+    expect(hub.publishChat('demo', { ...validMessage, createdAt: 'not-a-date' })).toBe(false);
+    expect(hub.publishChat('demo', null)).toBe(false);
+    expect(events).toEqual([]);
+    await closeServer(server, hub, ws);
+  });
+});

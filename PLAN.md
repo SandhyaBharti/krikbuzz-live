@@ -98,3 +98,43 @@ Review every mandatory criterion; run full API and WebSocket suite; test respons
 
 ## Phase completion report format
 For each phase report: files changed, commands run, actual test results, how to verify manually, limitations, and 3-5 viva prompts. Do not begin the next phase until the current phase checks pass or a blocker is clearly recorded.
+
+### Chat submission and live delivery
+
+A 201 response confirms the message was saved. Live WebSocket delivery is best effort and may fail after the save. Chat history remains available through the existing history endpoint. A publisher failure is logged without the exception or message contents.
+
+The chat API has no idempotency key. If the HTTP response is lost, retrying can create another message. A minimal future improvement is a client-generated submission key scoped to the user and match, backed by a unique database index. Repeated requests with the same key and text could return the original saved message. This would not guarantee exactly-once WebSocket delivery.
+
+### Task 8.7 — Chat history and reconnect recovery
+
+The chat panel loads the newest page first and can request older pages using the history endpoint's cursor. On WebSocket reconnect it walks backward from the newest page until it overlaps the last successfully loaded newest page or reaches the end. Messages are merged by ID. Failed requests can be retried without discarding loaded history.
+
+Chat remains live-only over WebSocket. Recovery depends on the authenticated history endpoint and is not an exactly-once delivery guarantee. A large gap can require multiple sequential requests.
+
+Task 8.6B WebSocket security verification remains outstanding.
+
+### Task 8.7C — Recovery race coverage
+
+Recovery merges live messages with fetched history by ID. Failed multi-page recovery retains the previous successful anchor and can be retried. Switching matches discards pending older-page and recovery responses.
+
+The history cursor orders by creation timestamp and ID, while catch-up stops at the first overlap with the previous newest page. A delayed write whose timestamp and ID sort before that overlap can be missed by automatic catch-up. Writes committed during pagination can also fall into an already scanned range. Loading older history may reveal such messages, but the current API provides no commit-order cursor or gap-free recovery guarantee. A future design could use a server-assigned, durable per-match sequence and fetch after the last confirmed sequence.
+
+### Task 8.6C - Intended WebSocket and chat product policy
+
+This section records the intended product behavior. Access-control and private-data verification remain OUTSTANDING.
+
+- WebSocket subscriptions are publicly readable for the selected match. Read-only subscriptions do not require JWT authentication.
+- Chat GET and POST requests require authentication.
+- WebSocket connections do not support writing chat messages.
+- Events must remain isolated by match.
+- Public chat payloads must contain only intended public fields. Private user information must be excluded.
+- Ball events and replay behavior must remain unchanged.
+
+Verification status
+
+- Public subscription and read-only access policy: OUTSTANDING
+- Chat REST authentication: OUTSTANDING
+- Match isolation: OUTSTANDING
+- Public payload fields and private-data exclusion: OUTSTANDING
+- WebSocket chat-write restrictions: OUTSTANDING
+- Ball event and replay compatibility for this policy: OUTSTANDING

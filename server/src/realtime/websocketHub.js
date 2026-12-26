@@ -9,6 +9,26 @@ function parseSince(rawSince) {
   return Number.isSafeInteger(since) ? since : null;
 }
 
+function sanitizeChatMessage(matchId, message) {
+  if (!MATCH_ID_PATTERN.test(matchId) || !message || typeof message !== 'object' || Array.isArray(message)) return null;
+  if (typeof message.id !== 'string' || message.id.length === 0 || message.matchId !== matchId) return null;
+  if (typeof message.text !== 'string' || message.text.trim().length === 0 || message.text.length > 500) return null;
+  if (typeof message.createdAt !== 'string' || Number.isNaN(Date.parse(message.createdAt))) return null;
+  const user = message.user;
+  if (!user || typeof user !== 'object' || Array.isArray(user) ||
+    typeof user.id !== 'string' || user.id.length === 0 ||
+    typeof user.name !== 'string' || user.name.trim().length === 0) return null;
+
+  // Rebuild the event payload from an explicit allow list; never serialize caller-owned objects.
+  return {
+    id: message.id,
+    matchId,
+    user: { id: user.id, name: user.name },
+    text: message.text,
+    createdAt: message.createdAt
+  };
+}
+
 export function attachWebSocketHub(server, { loadAfter } = {}) {
   if (typeof loadAfter !== 'function') {
     throw new TypeError('WebSocket hub requires a loadAfter(matchId, since) function.');
@@ -80,10 +100,28 @@ export function attachWebSocketHub(server, { loadAfter } = {}) {
   });
 
   function publish(matchId, event) {
+    if (event?.type === 'match-status' && event.matchId === matchId && event.status === 'completed') {
+      const payload = JSON.stringify({ type: 'match-status', matchId, status: event.status });
+      for (const subscriber of clients.get(matchId) || []) {
+        if (subscriber.ws.readyState === 1) subscriber.ws.send(payload);
+      }
+      return;
+    }
     for (const subscriber of clients.get(matchId) || []) {
       addPending(subscriber, event);
       drain(subscriber);
     }
+  }
+
+  // Chat is live-only: it bypasses the ball replay queue and is never replayed as a ball event.
+  function publishChat(matchId, message) {
+    const safeMessage = sanitizeChatMessage(matchId, message);
+    if (!safeMessage) return false;
+    const event = JSON.stringify({ type: 'chat', message: safeMessage });
+    for (const subscriber of clients.get(matchId) || []) {
+      if (subscriber.ws.readyState === 1) subscriber.ws.send(event);
+    }
+    return true;
   }
 
   async function close() {
@@ -93,5 +131,5 @@ export function attachWebSocketHub(server, { loadAfter } = {}) {
     await new Promise(resolve => wss.close(() => resolve()));
   }
 
-  return { wss, publish, close, clientCount: matchId => clients.get(matchId)?.size || 0 };
+  return { wss, publish, publishChat, close, clientCount: matchId => clients.get(matchId)?.size || 0 };
 }

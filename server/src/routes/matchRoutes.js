@@ -5,12 +5,14 @@ import { Ball } from '../models/Ball.js';
 import { MatchCounter } from '../models/MatchCounter.js';
 import { Prediction } from '../models/Prediction.js';
 import { User } from '../models/User.js';
+import { ChatMessage } from '../models/ChatMessage.js';
 import { getScore } from '../services/scoreService.js';
 import { getLeaderboard } from '../services/leaderboardService.js';
 import { askMatchQuestion } from '../services/askMatchService.js';
 import { generateMatchAnswer, GeminiServiceError } from '../services/geminiService.js';
 import { matchOperationQueue } from '../services/matchOperationQueue.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { moderateChatMessage } from '../services/chatModerationService.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PREDICTION_BUCKETS = new Set(['0-5', '6-10', '11+']);
@@ -18,6 +20,7 @@ const LEGACY_PREDICTION_RANGES = new Set(['0-5', '6-10', '11-15', '16+']);
 const ILLEGAL_EXTRA_TYPES = new Set(['wide', 'no-ball']);
 const T20_MAX_LEGAL_BALLS = 20 * 6;
 const ASK_QUESTION_MAX_LENGTH = 500;
+const CHAT_MESSAGE_MAX_LENGTH = 500;
 
 const GEMINI_ERROR_RESPONSES = Object.freeze({
   INVALID_QUESTION: { status: 400, message: 'The question is invalid.' },
@@ -59,6 +62,91 @@ export function createAskRateLimiter({ now = Date.now, maxRequests = 10, windowM
 }
 
 const consumeAskRateLimit = createAskRateLimiter();
+
+/** Fixed-window, per-user chat limiter. Process-local; it does not coordinate multiple instances. */
+export function createChatRateLimiter({ now = Date.now, maxMessages = 5, windowMs = 10_000 } = {}) {
+  const userWindows = new Map();
+  return userId => {
+    const currentTime = now();
+    for (const [key, window] of userWindows) {
+      if (currentTime >= window.resetAt) userWindows.delete(key);
+    }
+
+    const key = String(userId);
+    let window = userWindows.get(key);
+    if (!window || currentTime >= window.resetAt) {
+      window = { count: 0, resetAt: currentTime + windowMs };
+      userWindows.set(key, window);
+    }
+    if (window.count >= maxMessages) {
+      return Math.max(1, Math.ceil((window.resetAt - currentTime) / 1000));
+    }
+    // This mutation is synchronous, so concurrent handlers in this Node process cannot overshoot.
+    window.count += 1;
+    return null;
+  };
+}
+
+const consumeChatRateLimit = createChatRateLimiter();
+
+function parseChatLimit(value) {
+  if (value === undefined) return 50;
+  if (typeof value !== 'string' || !/^[1-9]\d{0,2}$/.test(value)) return null;
+  const parsed = Number(value);
+  return parsed <= 100 ? parsed : null;
+}
+
+function encodeChatCursor(message) {
+  return Buffer.from(JSON.stringify({
+    createdAt: new Date(message.createdAt).toISOString(),
+    id: String(message._id ?? message.id)
+  })).toString('base64url');
+}
+
+function parseChatCursor(value) {
+  if (value === undefined) return { kind: 'none' };
+  if (typeof value !== 'string' || value.length > 256 || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    return { kind: 'invalid' };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      Object.keys(parsed).length !== 2 || !Object.hasOwn(parsed, 'createdAt') || !Object.hasOwn(parsed, 'id') ||
+      typeof parsed.createdAt !== 'string' || !mongoose.isObjectIdOrHexString(parsed.id)) {
+      return { kind: 'invalid' };
+    }
+    const createdAt = new Date(parsed.createdAt);
+    if (Number.isNaN(createdAt.getTime()) || createdAt.toISOString() !== parsed.createdAt) return { kind: 'invalid' };
+    return { kind: 'valid', createdAt, id: new mongoose.Types.ObjectId(parsed.id) };
+  } catch {
+    return { kind: 'invalid' };
+  }
+}
+
+function publicChatMessage(message, fallbackUser) {
+  const populatedUser = message.userId && typeof message.userId === 'object' && typeof message.userId.name === 'string'
+    ? message.userId
+    : fallbackUser;
+  const rawUserId = populatedUser?._id ?? message.userId?._id ?? message.userId ?? fallbackUser?._id ?? fallbackUser?.id;
+  return {
+    id: String(message._id ?? message.id),
+    matchId: message.matchId,
+    user: {
+      id: String(rawUserId),
+      name: typeof populatedUser?.name === 'string' && populatedUser.name ? populatedUser.name : 'Fan'
+    },
+    text: message.text,
+    createdAt: new Date(message.createdAt).toISOString()
+  };
+}
+
+function validModerationDecision(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  const keys = Object.keys(result).sort();
+  if (result.allowed === true) return keys.length === 1 && keys[0] === 'allowed';
+  return result.allowed === false && keys.length === 2 && keys[0] === 'allowed' && keys[1] === 'reasonCode' &&
+    typeof result.reasonCode === 'string';
+}
 
 function parseSince(value) {
   if (value === undefined) return 0;
@@ -131,11 +219,14 @@ function isDuplicateKey(error) {
 }
 
 export function makeMatchRoutes({
-  models = { Match, Ball, MatchCounter, Prediction, User },
+  models = { Match, Ball, MatchCounter, Prediction, User, ChatMessage },
   engine = null,
   askMatch = askMatchQuestion,
   generateAnswer = generateMatchAnswer,
   checkAskRateLimit = consumeAskRateLimit,
+  moderateMessage = moderateChatMessage,
+  checkChatRateLimit = consumeChatRateLimit,
+  publishChat = () => {},
   operationQueue = matchOperationQueue
 } = {}) {
   const routes = Router();
@@ -190,6 +281,102 @@ export function makeMatchRoutes({
 
       const leaderboard = await getLeaderboard({ Prediction: models.Prediction, User: models.User ?? User }, id);
       return res.json({ success: true, matchId: id, leaderboard });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  routes.post('/:id/chat', requireAuth, async (req, res, next) => {
+    const { id } = req.params;
+    if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+
+    const submittedText = req.body?.text;
+    if (typeof submittedText !== 'string') {
+      return res.status(400).json({ error: 'text must be a non-empty string of at most 500 characters.' });
+    }
+    const text = submittedText.trim();
+    if (text.length < 1 || text.length > CHAT_MESSAGE_MAX_LENGTH) {
+      return res.status(400).json({ error: 'text must be a non-empty string of at most 500 characters.' });
+    }
+
+    try {
+      const matchExists = await models.Match.exists({ matchId: id });
+      if (!matchExists) return res.status(404).json({ error: 'Match not found.' });
+    } catch (error) {
+      return next(error);
+    }
+
+    const retryAfter = checkChatRateLimit(userIdOf(req.user));
+    if (retryAfter !== null) {
+      res.set('Retry-After', String(retryAfter));
+      return res.status(429).json({ error: 'CHAT_RATE_LIMITED', message: 'Too many chat messages. Please try again later.' });
+    }
+
+    let decision;
+    try {
+      decision = await moderateMessage(text);
+    } catch {
+      return res.status(503).json({ error: 'CHAT_MODERATION_UNAVAILABLE', message: 'Chat moderation is temporarily unavailable.' });
+    }
+    if (!validModerationDecision(decision)) {
+      return res.status(503).json({ error: 'CHAT_MODERATION_UNAVAILABLE', message: 'Chat moderation is temporarily unavailable.' });
+    }
+    if (decision.allowed !== true) {
+      return res.status(422).json({ error: 'CHAT_MESSAGE_BLOCKED', message: 'This message cannot be sent.' });
+    }
+
+    let saved;
+    try {
+      saved = await models.ChatMessage.create({
+        matchId: id,
+        userId: userIdOf(req.user),
+        text
+      });
+    } catch (error) {
+      return next(error);
+    }
+
+    const message = publicChatMessage(saved, req.user);
+    try {
+      const published = await publishChat(id, message);
+      if (published === false) console.error('Chat publish failed after persistence.');
+    } catch {
+      // Publisher errors may contain private data. Log only the event.
+      console.error('Chat publish failed after persistence.');
+    }
+    return res.status(201).json({ message });
+  });
+
+  routes.get('/:id/chat', requireAuth, async (req, res, next) => {
+    try {
+      const { id } = req.params;
+      if (!MATCH_ID_PATTERN.test(id)) return res.status(400).json({ error: 'Invalid match id.' });
+
+      const limit = parseChatLimit(req.query.limit);
+      if (limit === null) return res.status(400).json({ error: 'limit must be an integer from 1 to 100.' });
+      const cursor = parseChatCursor(req.query.cursor);
+      if (cursor.kind === 'invalid') return res.status(400).json({ error: 'Invalid chat cursor.' });
+
+      const matchExists = await models.Match.exists({ matchId: id });
+      if (!matchExists) return res.status(404).json({ error: 'Match not found.' });
+
+      const filter = { matchId: id };
+      if (cursor.kind === 'valid') {
+        filter.$or = [
+          { createdAt: { $lt: cursor.createdAt } },
+          { createdAt: cursor.createdAt, _id: { $lt: cursor.id } }
+        ];
+      }
+      const rows = await models.ChatMessage.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(limit + 1)
+        .populate('userId', 'name')
+        .lean();
+      const hasMore = rows.length > limit;
+      const page = rows.slice(0, limit).reverse();
+      const messages = page.map(message => publicChatMessage(message));
+      const nextCursor = hasMore && page.length ? encodeChatCursor(page[0]) : null;
+      return res.json({ messages, nextCursor });
     } catch (error) {
       return next(error);
     }
@@ -362,6 +549,7 @@ export function makeMatchRoutes({
     try {
       if (req.params.id !== 'demo') return res.status(404).json({ error: 'Match not found.' });
       const event = await engine.deliver();
+      if (!event) return res.status(409).json({ error: 'Match is completed.' });
       return res.status(201).json(event);
     } catch (error) {
       return next(error);

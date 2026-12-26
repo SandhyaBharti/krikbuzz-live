@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "test": "node --test src/predictions/predictionState.test.js src/ask/askMatchState.test.js"
+    "test": "npm run test:helpers && npm run test:components",
+    "test:helpers": "node --test src/predictions/predictionState.test.js src/ask/askMatchState.test.js src/chat/chatState.test.js",
+    "test:components": "vitest run --config vitest.config.js --configLoader runner"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.0.0",
@@ -18,5 +20,11 @@
     "react-router-dom": "^7.18.8",
     "tailwindcss": "^4.0.0",
     "vite": "^6.0.5"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "jsdom": "^31.3.0",
+    "vitest": "^5.1.2"
   }
 }

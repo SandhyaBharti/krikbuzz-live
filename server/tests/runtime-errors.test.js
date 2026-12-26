@@ -80,11 +80,12 @@ describe('Express JSON error handling', () => {
     expect(response.body).toEqual({ error: 'Request body is too large.' });
   });
 
-  it('preserves Prediction in production model wiring shared by engine and routes', async () => {
+  it('preserves prediction and chat model injection shared by engine and routes', async () => {
     const source = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
     expect(source).toMatch(/import\s*\{\s*Prediction\s*\}\s*from\s*['"]\.\/models\/Prediction\.js['"]/);
-    expect(source).toMatch(/const\s+models\s*=\s*\{\s*Match\s*,\s*Ball\s*,\s*MatchCounter\s*,\s*Prediction\s*\}/);
+    expect(source).toMatch(/import\s*\{\s*ChatMessage\s*\}\s*from\s*['"]\.\/models\/ChatMessage\.js['"]/);
+    expect(source).toMatch(/const\s+models\s*=\s*\{[^}]*\bMatch\b[^}]*\bBall\b[^}]*\bMatchCounter\b[^}]*\bPrediction\b[^}]*\bUser\b[^}]*\bChatMessage\b/);
     expect(source).toMatch(/createMatchEngine\(\{\s*models\s*,/);
-    expect(source).toMatch(/makeMatchRoutes\(\{\s*models\s*,\s*engine\s*\}\)/);
+    expect(source).toMatch(/makeMatchRoutes\(\{\s*models\s*,\s*engine\s*,\s*publishChat\s*:/);
   });
 });

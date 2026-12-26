@@ -2,7 +2,7 @@ import { MatchCounter } from '../models/MatchCounter.js';
 import { Ball } from '../models/Ball.js';
 import { Match } from '../models/Match.js';
 import { Prediction } from '../models/Prediction.js';
-import { getScore } from './scoreService.js';
+import { getInningsScore } from './scoreService.js';
 import { isLegalDelivery, scoreCompletedOver } from './predictionService.js';
 import { allocateNextSequence } from './sequenceService.js';
 import { matchOperationQueue } from './matchOperationQueue.js';
@@ -44,16 +44,55 @@ export function createMatchEngine({
   let tail = Promise.resolve();
   const scoringTasks = new Set();
 
+  function haltLoop() {
+    running = false;
+    loopGeneration += 1;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (activeLoopOwner === owner) activeLoopOwner = null;
+  }
+
+  async function completeMatch(match) {
+    match.status = 'completed';
+    await match.save();
+    haltLoop();
+    publish('demo', { type: 'match-status', matchId: 'demo', status: match.status });
+  }
+
+  const inningsFinished = score => score.legalBalls >= 120 || score.wickets >= 10;
+
   async function deliver() {
     const match = await models.Match.findOne({ matchId: 'demo' });
     if (!match) throw new Error('Demo match is missing.');
 
-    let score = await getScore(models, 'demo');
-    if (score.legalBalls >= 120) {
-      // Never reuse an innings number: old stored innings must not enter the new score.
-      match.innings += 1;
+    if (match.status === 'completed') {
+      haltLoop();
+      return null;
+    }
+    // Preserve legacy history and its innings number. Never generate another ball.
+    if (match.innings > 2) {
+      await completeMatch(match);
+      return null;
+    }
+    if (!Number.isInteger(match.innings) || match.innings < 1) {
+      throw new Error('Invalid demo innings.');
+    }
+
+    let score = await getInningsScore(models, 'demo', match.innings);
+    if (match.innings === 1 && inningsFinished(score)) {
+      // Recover a boundary already persisted by an earlier simulator.
+      match.innings = 2;
       await match.save();
-      score = await getScore(models, 'demo');
+      score = await getInningsScore(models, 'demo', 2);
+    }
+    let target = null;
+    if (match.innings === 2) {
+      const first = await getInningsScore(models, 'demo', 1);
+      target = first.runs + 1;
+      if (inningsFinished(score) || score.runs >= target) {
+        await completeMatch(match);
+        return null;
+      }
     }
 
     const outcome = outcomes[cursor++ % outcomes.length];
@@ -72,7 +111,16 @@ export function createMatchEngine({
     });
 
     const ball = stored.toObject ? stored.toObject() : stored;
-    const event = { type: 'ball', seq: ball.seq, ball, score: await getScore(models, 'demo') };
+    const updated = await getInningsScore(models, 'demo', ball.innings);
+    let currentScore = updated;
+    if (ball.innings === 1 && inningsFinished(updated)) {
+      match.innings = 2;
+      await match.save();
+      currentScore = await getInningsScore(models, 'demo', 2);
+    } else if (ball.innings === 2 && (inningsFinished(updated) || updated.runs >= target)) {
+      await completeMatch(match);
+    }
+    const event = { type: 'ball', seq: ball.seq, ball, score: currentScore };
     publish('demo', event);
 
     // Launch scoring only on a legal delivery that can complete an over. The
