@@ -13,6 +13,7 @@ import { generateMatchAnswer, GeminiServiceError } from '../services/geminiServi
 import { matchOperationQueue } from '../services/matchOperationQueue.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { moderateChatMessage } from '../services/chatModerationService.js';
+import { websocketTicketService } from '../services/websocketTicketService.js';
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PREDICTION_BUCKETS = new Set(['0-5', '6-10', '11+']);
@@ -231,7 +232,34 @@ export function makeMatchRoutes({
 } = {}) {
   const routes = Router();
 
-  routes.get('/', async (req, res, next) => {
+    // Issue a short-lived, single-use ticket for an authenticated WebSocket connection.
+  routes.post('/:id/ws-ticket', requireAuth, async (req, res, next) => {
+    try {
+      const { id } = req.params;
+
+      if (!MATCH_ID_PATTERN.test(id)) {
+        return res.status(400).json({ error: 'Invalid match id.' });
+      }
+
+      const matchExists = await models.Match.exists({ matchId: id });
+
+      if (!matchExists) {
+        return res.status(404).json({ error: 'Match not found.' });
+      }
+
+      const result = websocketTicketService.issue({
+        userId: userIdOf(req.user),
+        matchId: id
+      });
+
+      res.set('Cache-Control', 'no-store');
+      return res.json(result);
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  routes.get('/', requireAuth, async (req, res, next) => {
     try {
       const matches = await models.Match.find().sort({ createdAt: 1 }).lean();
       const result = await Promise.all(matches.map(async match => ({
@@ -248,7 +276,7 @@ export function makeMatchRoutes({
     }
   });
 
-  routes.get('/:id/balls', async (req, res, next) => {
+ routes.get('/:id/balls', requireAuth, async (req, res, next) => {
     try {
       const { id } = req.params;
       if (!MATCH_ID_PATTERN.test(id)) {
